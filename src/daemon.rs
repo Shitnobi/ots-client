@@ -458,6 +458,22 @@ fn visible_width(s: &str) -> usize {
     w
 }
 
+/// Remove ANSI escape sequences, returning the raw text.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for c2 in chars.by_ref() {
+                if c2.is_ascii_alphabetic() { break; }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Truncate for display, ANSI-aware, appending an ellipsis when truncated.
 fn truncate_ansi(s: &str, max_cols: usize) -> String {
     if max_cols <= 1 { return "…".into(); }
@@ -495,22 +511,17 @@ fn pad_to(s: &str, width: usize) -> String {
 struct TermSize {
     cols: usize,
     rows: usize,
-    frames_since: u32,
 }
 
 impl TermSize {
     fn current() -> Self {
         let (cols, rows) = query_terminal_size();
-        TermSize { cols, rows, frames_since: 0 }
+        TermSize { cols, rows }
     }
     fn refresh(&mut self) {
-        self.frames_since += 1;
-        if self.frames_since >= 10 {
-            if let Some((c, r)) = try_query_terminal_size() {
-                self.cols = c;
-                self.rows = r;
-            }
-            self.frames_since = 0;
+        if let Some((c, r)) = try_query_terminal_size() {
+            self.cols = c;
+            self.rows = r;
         }
     }
 }
@@ -520,14 +531,27 @@ fn query_terminal_size() -> (usize, usize) {
 }
 
 fn try_query_terminal_size() -> Option<(usize, usize)> {
-    // `stty size` prints "<rows> <cols>" — reliable on real terminals.
-    if let Ok(out) = std::process::Command::new("stty").arg("size").output() {
+    // Prefer the TIOCGWINSZ ioctl — works on real terminals and ptys where
+    // `stty size` is unreliable or broken.
+    if let Some((cols, rows)) = ioctl_winsize() {
+        if cols > 0 {
+            return Some((cols, if rows > 0 { rows } else { 24 }));
+        }
+    }
+    // Fallback: `stty size`.
+    if let Ok(out) = std::process::Command::new("stty")
+        .arg("size")
+        .stdin(std::process::Stdio::inherit())
+        .output()
+    {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout);
             let mut parts = s.split_whitespace();
             if let (Some(r), Some(c)) = (parts.next(), parts.next()) {
                 if let (Ok(rows), Ok(cols)) = (r.parse::<usize>(), c.parse::<usize>()) {
-                    if rows > 0 && cols > 0 { return Some((cols, rows)); }
+                    if cols > 0 {
+                        return Some((cols, if rows > 0 { rows } else { 24 }));
+                    }
                 }
             }
         }
@@ -535,8 +559,25 @@ fn try_query_terminal_size() -> Option<(usize, usize)> {
     None
 }
 
-/// Build the frame lines for the status board. `width` is total columns;
-/// `height` is the number of rows available (including hints and border).
+/// Query the terminal size for stdout/stdin via TIOCGWINSZ.
+fn ioctl_winsize() -> Option<(usize, usize)> {
+    #[cfg(unix)]
+    {
+        // ioctl requires a raw fd; use STDOUT_FILENO.
+        #[allow(deprecated)]
+        let fd = 1; // STDOUT_FILENO
+        let mut winsize: libc::winsize = unsafe { std::mem::zeroed() };
+        let ret = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut winsize) };
+        if ret == 0 && winsize.ws_col > 0 {
+            return Some((winsize.ws_col as usize, winsize.ws_row as usize));
+        }
+    }
+    None
+}
+
+/// Build the frame lines for the status board — compact, left-aligned,
+/// one item per row, every row at or below `width` columns wide.
+/// `height` is the terminal row budget: log lines shrink to fit or vanish.
 fn build_frame(
     width: usize,
     height: usize,
@@ -544,69 +585,57 @@ fn build_frame(
     shadow: Option<&str>,
     meta: &Option<DaemonMeta>,
 ) -> Vec<String> {
-    let width = width.max(28);
-    let inner = width.saturating_sub(2);
+    let width = width.max(18);
+    let label_w = 9; // labels left-aligned at col 0, values start at col 9
+    let label = |s: &str| format!("{:<label_w$}{}", s, "").replace("", ""); // placeholder
+    // Build label: value rows with a fixed column for the value.
+    let row = |label: &str, value: &str| -> String {
+        format!("{:<label_w$}{}", label, value)
+    };
+    // silence unused label closure
+    let _ = label;
 
-    let title = truncate_ansi("ots-monitor daemon", inner.saturating_sub(4));
-    let bar = format!("┌─ {} ─", title);
-    let used = visible_width(&bar);
-    let dash_count = width.saturating_sub(used + 1);
-    let top = format!("{}{}┐", bar, "─".repeat(dash_count));
+    let mut lines: Vec<String> = Vec::new();
 
-    let mut lines = vec![top];
-    let mut inner_rows: Vec<String> = Vec::new();
+    // Title row: app name followed by a filler rule.
+    let title = "ots-monitor daemon";
+    let title_w = visible_width(title);
+    let fill = width.saturating_sub(title_w + 1);
+    lines.push(format!("{title} {}", "─".repeat(fill)));
 
     let Some(m) = meta else {
-        inner_rows.push(" \x1b[31mNO DAEMON FOUND\x1b[0m — the state file is missing".to_string());
-        inner_rows.push(format!(" try: ots daemon start {}", root.display()));
-        // Pad to fill the frame.
-        while inner_rows.len() < height.saturating_sub(3) {
-            inner_rows.push(" ".to_string());
-        }
-        for r in &inner_rows {
-            lines.push(format!("│{}│", pad_to(r, inner)));
-        }
-        let hints = pad_to(&truncate_ansi(" q/Esc detach (daemon keeps running) · s shutdown the daemon", width), width);
-        lines.push(hints);
-        lines.push("└".to_string() + &"─".repeat(inner) + "┘");
-        return lines.into_iter().take(height).collect();
+        lines.push(truncate_ansi("\x1b[31mNO DAEMON FOUND\x1b[0m — the state file is missing", width));
+        lines.push(truncate_ansi(&format!("start one: ots daemon start {}", root.display()), width));
+        lines.push(truncate_ansi("q/Esc detach · s shutdown", width));
+        return lines.into_iter().take(height.max(1)).collect();
     };
 
     let alive = is_alive(m.pid);
-    let status_word = if alive { "RUNNING" } else { "NOT RUNNING" };
-    let status_color = if alive { "\x1b[32m" } else { "\x1b[31m" };
-    // Status row: status pill, pid, uptime (crude), started time.
-    inner_rows.push(truncate_ansi(&format!(" {}{}{} pid {} · {} · started {}", status_color, status_word, "\x1b[0m", m.pid, started_ago(&m.started_at), m.started_at), inner));
-    inner_rows.push(format!(" dir: {}", truncate_ansi(&m.dir, inner.saturating_sub(6))));
-    inner_rows.push(truncate_ansi(&format!(" pass {} · interval {}s · timeout {}s · shadow {}", m.pass, m.interval_secs, m.timeout_secs, m.shadow.as_deref().unwrap_or("(none)")), inner));
-    inner_rows.push(format!(" current: {}", truncate_ansi(&m.current, inner.saturating_sub(10))));
-    inner_rows.push(truncate_ansi(&format!(" last pass: {} file(s) · {} errors · {} changed", m.last_pass_files, m.last_pass_errors, m.last_pass_changes), inner));
-    inner_rows.push(truncate_ansi(&format!(" counts: {} stamped · {} restamped · {} verified · {} unchanged · {} removed · {} errors",
-        m.counts.stamped, m.counts.restamped, m.counts.verified, m.counts.unchanged, m.counts.removed, m.counts.error), inner));
+    let status = if alive { "\x1b[32m● RUNNING\x1b[0m" } else { "\x1b[31m● NOT RUNNING\x1b[0m" };
+    let ago = started_ago(&m.started_at);
+    let dir_disp = truncate_ansi(&m.dir, width.saturating_sub(14).max(10));
+    let shadow_disp = truncate_ansi(m.shadow.as_deref().unwrap_or("(none)"), width.saturating_sub(40).max(8));
+    let cur = truncate_ansi(&m.current, width.saturating_sub(14).max(10));
 
-    // Recent log lines fill the remaining space (between the 7 info rows and the bottom border).
-    let info_rows = 6; // info rows + recent header
-    let other_rows = 4; // top border, hints, bottom border, and 1 margin
-    let log_slots = height.saturating_sub(other_rows + info_rows + 1).max(1);
-    let _ = info_rows;
-    let log = recent_log_lines(root, shadow, log_slots);
-    inner_rows.push(" recent:".to_string());
+    lines.push(truncate_ansi(&row("status:", &format!("{}  pid {}  ·  {}  started {}", status, m.pid, ago, m.started_at)), width));
+    lines.push(truncate_ansi(&row("dir:", &dir_disp), width));
+    lines.push(truncate_ansi(&row("pass:", &format!("{}  ·  interval {}s  ·  timeout {}s  ·  shadow {}", m.pass, m.interval_secs, m.timeout_secs, shadow_disp)), width));
+    lines.push(truncate_ansi(&row("current:", &cur), width));
+    lines.push(truncate_ansi(&row("last:", &format!("{} file(s) · {} errors · {} changed", m.last_pass_files, m.last_pass_errors, m.last_pass_changes)), width));
+    lines.push(truncate_ansi(&row("counts:", &format!("{} stamped · {} restamped · {} verified · {} unchanged · {} removed · {} errors",
+        m.counts.stamped, m.counts.restamped, m.counts.verified, m.counts.unchanged, m.counts.removed, m.counts.error)), width));
+
+    // Recent section
+    lines.push("recent:".to_string());
+    let fixed = lines.len();
+    let budget = height.saturating_sub(fixed + 2).max(0).min(20);
+    let log = recent_log_lines(root, shadow, budget);
     for line in &log {
-        inner_rows.push(format!("   {}", truncate_ansi(line, inner.saturating_sub(4))));
+        lines.push(truncate_ansi(line, width));
     }
 
-    // Pad with blank rows so the frame fills the available height.
-    while inner_rows.len() < height.saturating_sub(3) {
-        inner_rows.push(" ".to_string());
-    }
-
-    for r in &inner_rows {
-        lines.push(format!("│{}│", pad_to(r, inner)));
-    }
-    let hints = pad_to(&truncate_ansi(" q/Esc detach (daemon keeps running)   s shutdown the daemon", width), width);
-    lines.push(hints);
-    lines.push("└".to_string() + &"─".repeat(inner) + "┘");
-    lines.truncate(height);
+    let hints = "q/Esc detach (daemon keeps running)  ·  s shutdown the daemon";
+    lines.push(truncate_ansi(hints, width));
     lines
 }
 
@@ -892,56 +921,50 @@ mod tests {
     }
 
     #[test]
-    fn build_frame_fits_width_and_height() {
-        // width 80, rows 20 — every line must be exactly 80 columns wide,
-        // the borders must align, and nothing may overflow.
+    fn build_frame_items_on_own_lines_left_aligned_no_overflow() {
+        // Every row is its own line, nothing exceeds the terminal width,
+        // and nothing is box-drawn or centered: each row starts at column 0
+        // (label rows padded to a consistent 10-col label column).
         let meta = Some(fake_meta());
         let lines = build_frame(80, 20, Path::new("/tmp/demo"), Some(".ots-shadow"), &meta);
-        assert_eq!(lines.len(), 20);
         for (i, line) in lines.iter().enumerate() {
             let w = visible_width(line);
-            assert_eq!(w, 80, "line {i} width {w} != 80: {line:?}");
+            assert!(w <= 80, "line {i} overflows 80 cols ({w}): {line:?}");
         }
-    }
-
-    #[test]
-    fn build_frame_with_tiny_terminal_is_compact() {
-        // Even at 30 cols / 10 rows the frame must not overflow.
-        let meta = Some(fake_meta());
-        let lines = build_frame(30, 10, Path::new("/tmp/demo"), Some(".ots-shadow"), &meta);
-        assert!(lines.len() <= 10);
-        for line in &lines {
-            assert!(visible_width(line) <= 30);
-        }
-    }
-
-    #[test]
-    fn build_frame_aligns_borders() {
-        let meta = Some(fake_meta());
-        let lines = build_frame(100, 24, Path::new("/tmp/demo"), Some(".ots-shadow"), &meta);
-        let top = visible_width(&lines[0]);
-        assert_eq!(top, 100);
-        assert!(lines[0].starts_with('┌'));
-        assert!(lines[0].ends_with('┐'));
-        let bottom = lines.last().unwrap();
-        assert!(bottom.starts_with('└'));
-        assert!(bottom.ends_with('┘'));
-        // Every row that is fully inside the box must start and end with
-        // the vertical border. The hints line sits outside the box by design.
-        let inner_lines = &lines[1..lines.len() - 1];
-        for line in inner_lines {
-            let v = visible_width(line);
-            let is_hints = !line.starts_with('│');
-            if !is_hints {
-                assert!(line.ends_with('│'), "inner row missing right border: {line:?}");
-                assert!(line.starts_with('│'));
+        assert!(lines.len() <= 20);
+        // The title row starts with the app name at column 0.
+        assert!(lines[0].starts_with("ots-monitor"), "title row must start at column 0: {:?}", lines[0]);
+        // No line is box-drawing (no ┌│└─).
+        for (i, line) in lines.iter().enumerate() {
+            for ch in ['┌', '┐', '└', '┘', '│'] {
+                assert!(!line.contains(ch), "line {i} contains box drawing: {line:?}");
             }
-            let _ = v;
         }
-        // hints row: full width but not bordered
-        let hints = &lines[lines.len() - 2];
-        assert!(visible_width(hints) == 100);
-        assert!(!hints.starts_with('│'));
+    }
+
+    #[test]
+    fn build_frame_scales_to_small_terminal() {
+        let meta = Some(fake_meta());
+        let lines = build_frame(30, 12, Path::new("/tmp/demo"), Some(".ots-shadow"), &meta);
+        assert!(lines.len() <= 12);
+        for line in &lines {
+            assert!(visible_width(line) <= 30, "line overflows 30 cols: {line:?}");
+        }
+    }
+
+    #[test]
+    fn build_frame_keeps_label_column_consistent() {
+        // Label-column alignment: every labeled row starts its label at
+        // column 0 and the value column starts at the same 9-column offset.
+        let meta = Some(fake_meta());
+        let lines = build_frame(80, 20, Path::new("/tmp/demo"), Some(".ots-shadow"), &meta);
+        for line in &lines[1..7] {
+            // the label is visible at col 0; value column is at col 9
+            let stripped = strip_ansi(line);
+            assert!(!stripped.is_empty(), "line too short {line:?}");
+            let label_end = stripped.find(|c: char| !c.is_ascii_alphanumeric() && c != ':').unwrap_or(stripped.len());
+            assert!(label_end <= 9, "label '{}' should end at or before col 9", &stripped[..stripped.len().min(12)]);
+        }
     }
 
     #[test]

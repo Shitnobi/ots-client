@@ -722,6 +722,7 @@ dependencies = [
  "clap",
  "getrandom 0.3.4",
  "hex",
+ "libc",
  "opentimestamps",
  "reqwest",
  "serde",

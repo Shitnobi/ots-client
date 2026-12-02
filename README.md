@@ -10,7 +10,11 @@ It can:
   `<file>.ots` next to the file;
 * **keep completing any pending timestamps for as long as it runs** —
   `ots watch <file>...` polls each file's calendar and writes the upgraded
-  `.ots` back to disk as soon as the commitment is anchored in Bitcoin.
+  `.ots` back to disk as soon as the commitment is anchored in Bitcoin;
+* **keep directories' files timestamped and current** — `ots monitor <dir>`
+  scans a directory for file changes since the last scan, verifies each
+  changed file's timestamp, and makes a fresh one (retaining the old
+  `.ots` as a backup) if verification fails.
 
 Design notes
 ------------
@@ -58,6 +62,7 @@ ots status  <file> [--ots <path>] [--json]
 ots upgrade <file> [--ots <path>] [--json]
 ots verify  <file> [--ots <path>] [--json]
 ots watch   <path>... [--once] [--exit-when-complete] [--interval <secs>]
+ots monitor <dir>... [--once] [--interval <secs>] [--calendars <list>]
 ```
 
 ### Manual timestamping
@@ -72,6 +77,31 @@ ots upgrade report.pdf       # try to complete now (exit 3 while pending)
 Default calendars: `https://a.pool.opentimestamps.org` and
 `https://b.pool.opentimestamps.org`. Use `--calendars` to add or replace
 them (comma-separated or repeated).
+
+### Keep directories current (`monitor`)
+
+```sh
+ots monitor documents/          # scan recursively
+ots monitor documents/ --once   # single pass, then exit
+```
+
+Each pass, every file in the watched directory is compared against the
+last scan — by size and mtime first (unchanged files are never re-read),
+then by content hash. For every file whose content changed (or that is
+new, or whose `.ots` is missing/corrupt), the timestamp is verified and
+if verification fails:
+
+* the old `.ots` is renamed to `<file>.ots.bak.<UTC timestamp>` (retained,
+  never deleted), and
+* a fresh timestamp is created and installed as the file's `.ots`.
+
+Files that were deleted are dropped from the state (their `.ots` files are
+left in place). The state lives in a hidden `.ots-monitor-state.json` inside
+the watched directory (skipped by all walks), updated atomically after each
+pass. Exit codes: `0` = every watched file is verified or was
+stamped/re-stamped; `1` = errors (read/stamp/write failures — the failed
+file is kept in the state so the next pass retries it); `2` = nothing to
+watch.
 
 ### Auto-complete while running (`watch`)
 
@@ -106,6 +136,7 @@ Status / exit codes:
 | `status` | digest matches        | —                  | mismatch / parse error     |
 | `verify` | complete + match      | match, unconfirmed | mismatch / parse error     |
 | `upgrade`| completed             | still pending      | error                      |
+| `monitor`| all verified/stamped  | —                  | errors                     |
 
 Tests
 -----
@@ -114,6 +145,11 @@ Tests
 cargo test                  # unit + end-to-end (mock calendar, offline)
 ./test/ots_test.sh          # offline CLI smoke tests (10 checks)
 ```
+
+Monitor integration tests (new-file stamp, unchanged pass-through,
+content-change re-stamp with backup retention, deletion, corrupt-`.ots`
+repair) live in `tests/monitor_e2e.rs` and run against the same in-process
+mock calendar.
 
 The end-to-end tests spin up an in-process mock calendar and exercise the
 real HTTP code paths — no network needed. Live verification against the

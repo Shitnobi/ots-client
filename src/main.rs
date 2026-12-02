@@ -6,12 +6,14 @@
 //!   upgrade <file>           try to complete a pending timestamp now
 //!   verify  <file>           check digest match and report attestations
 //!   watch   <path>...        keep completing pending timestamps forever
+//!   monitor <dir>...        watch directories for file changes and
+//!                            re-stamp/verify them while running
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use ots_client::{ots, watch};
+use ots_client::{monitor, ots, watch};
 use clap::{Parser, Subcommand};
 
 
@@ -70,6 +72,26 @@ enum Command {
         ots: Option<PathBuf>,
         #[arg(long)]
         json: bool,
+    },
+    /// Keep directories timestamped and current while running: scans for
+    /// file changes, verifies each changed file's timestamp, and makes a
+    /// fresh timestamp (retaining the old one) if verification fails.
+    Monitor {
+        /// Directories to watch recursively
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        /// Seconds between passes
+        #[arg(long, env = "OTS_INTERVAL", default_value = "300")]
+        interval: u64,
+        /// Per-calendar HTTP timeout in seconds (for new stamps)
+        #[arg(long, env = "OTS_TIMEOUT", default_value = "30")]
+        timeout: u64,
+        /// Calendar(s) for new stamps (default: the two canonical pools)
+        #[arg(long, env = "OTS_CALENDARS", value_delimiter = ',')]
+        calendars: Option<Vec<String>>,
+        /// Run exactly one pass and exit
+        #[arg(long)]
+        once: bool,
     },
     /// Keep completing pending timestamps while the daemon runs
     Watch {
@@ -263,6 +285,17 @@ async fn main() -> Result<()> {
                 Some(false) => bail!("digest mismatch"),
                 None => bail!("digest not checked"),
             }
+        }
+        Command::Monitor { dirs, interval, timeout, calendars, once } => {
+            let config = monitor::MonitorConfig {
+                roots: dirs,
+                interval: Duration::from_secs(interval),
+                timeout: Duration::from_secs(timeout),
+                calendars: resolve_calendars(calendars),
+                once,
+            };
+            let code = monitor::monitor_run(&config).await?;
+            std::process::exit(code);
         }
         Command::Watch { paths, interval, timeout, once, exit_when_complete } => {
             let config = watch::WatchConfig {

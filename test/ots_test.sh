@@ -66,6 +66,23 @@ code=0
 "$OTS" watch "$TMP/does-not-exist.txt" --once >/dev/null 2>&1 || code=$?
 [ "$code" = "2" ] && ok "watch exits 2 when no targets found" || bad "watch exit code (got $code, want 2)"
 
+# 6b. Monitor on a missing directory errors out clearly
+code=0
+"$OTS" monitor "$TMP/no-such-dir" --once >/dev/null 2>&1 || code=$?
+[ "$code" != "0" ] && ok "monitor errors on missing directory" || bad "monitor should error on missing directory"
+
+# 6c. Monitor passes through a file whose .ots is already valid (offline).
+MONDIR="$TMP/monitor-pass"
+mkdir -p "$MONDIR"
+echo "monitor fixture" > "$MONDIR/fixture.txt"
+( cd "$ROOT" && cargo run -q --example make-fixture -- "$MONDIR/fixture.txt" ) >/dev/null 2>&1
+"$OTS" monitor "$MONDIR" --once 2>&1 | grep -q "verified" \
+  && ok "monitor verifies an unchanged fixture file" \
+  || bad "monitor should report verified for fixture"
+code=0
+"$OTS" monitor "$MONDIR" --once >/dev/null 2>&1 || code=$?
+[ "$code" = "0" ] && ok "monitor exits 0 when everything is valid" || bad "monitor exit code (got $code, want 0)"
+
 # 7. stamp refuses to overwrite an existing .ots without --force. This path
 # must refuse *before* touching the network.
 code=0

@@ -3,7 +3,9 @@
 //! * [`ots`] — core protocol: stamp, inspect, upgrade.
 //! * [`watch`] — the daemon loop that keeps completing pending timestamps.
 //! * [`monitor`] — scan a directory for file changes and re-stamp/verify them.
+//! * [`daemon`] — run the monitor as a background process with a live status board.
 
+pub mod daemon;
 pub mod monitor;
 pub mod ots;
 pub mod watch;

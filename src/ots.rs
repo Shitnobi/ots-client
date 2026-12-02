@@ -25,6 +25,7 @@
 //! official client's `--no-bitcoin` mode.
 
 use std::io::Cursor;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
 use opentimestamps::attestation::Attestation;
@@ -560,5 +561,66 @@ mod tests {
         let status = inspect(&out, Some(data)).unwrap();
         assert_eq!(status.bitcoin_heights, vec![973018]);
         assert!(status.is_complete());
+    }
+}
+
+/// The directory that owns a data file for .ots placement.
+pub fn managed_root_for(data: &Path) -> PathBuf {
+    data.parent()
+        .map(|p| p.to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Compute the `.ots` path for a data file. With `shadow = Some(name)`, the
+/// timestamp is stored in `<managed-root>/<name>/<relative-path>.ots`
+/// mirroring the tree; otherwise beside the file as `<file>.ots`.
+pub fn ots_path_for(data: &Path, managed_root: &Path, shadow: Option<&str>) -> PathBuf {
+    match shadow {
+        Some(name) => {
+            let rel = data.strip_prefix(managed_root).unwrap_or(data);
+            let shadow_rel = managed_root.join(name).join(rel);
+            shadow_rel.with_file_name(format!(
+                "{}.ots",
+                data.file_name().unwrap_or_default().to_string_lossy()
+            ))
+        }
+        None => PathBuf::from(format!("{}.ots", data.display())),
+    }
+}
+
+/// Default shadow directory name.
+pub const SHADOW_DEFAULT: &str = ".ots-shadow";
+
+/// Resolve the shadow directory option into a concrete name, or `None` when
+/// the shadow mode is disabled (`no_shadow`).
+pub fn resolve_shadow(no_shadow: bool, shadow_dir: &str) -> Option<String> {
+    if no_shadow {
+        None
+    } else {
+        Some(shadow_dir.to_string())
+    }
+}
+
+#[cfg(test)]
+mod shadow_helpers_tests {
+    use super::*;
+
+    #[test]
+    fn beside_file_when_no_shadow() {
+        let p = ots_path_for(Path::new("doc/report.pdf"), Path::new("doc"), None);
+        assert_eq!(p, PathBuf::from("doc/report.pdf.ots"));
+    }
+
+    #[test]
+    fn shadow_mirrors_relative_path() {
+        let p = ots_path_for(Path::new("doc/sub/report.pdf"), Path::new("doc"), Some(".ots-shadow"));
+        assert_eq!(p, PathBuf::from("doc/.ots-shadow/sub/report.pdf.ots"));
+    }
+
+    #[test]
+    fn managed_root_for_file_in_plain_dir() {
+        assert_eq!(managed_root_for(Path::new("report.pdf")), PathBuf::from("."));
+        assert_eq!(managed_root_for(Path::new("a/b/report.pdf")), PathBuf::from("a/b"));
     }
 }

@@ -28,8 +28,12 @@ pub struct WatchTarget {
 /// * If a path is a bare `.ots` file, the data file is the sibling with the
 ///   `.ots` suffix stripped. If that doesn't exist, the target is skipped.
 /// * Otherwise the path is treated as a data file and the `.ots` path is
-///   `<path>.ots`.
-pub fn collect_targets(paths: &[PathBuf]) -> Result<Vec<WatchTarget>> {
+///   `<path>.ots` (beside the file, or in the shadow directory when
+///   `shadow` is set).
+///
+/// With `shadow = Some(name)`, the `.ots` is stored in `<managed-root>/<name>/`
+/// mirroring the tree structure of `<managed-root>`.
+pub fn collect_targets(paths: &[PathBuf], shadow: Option<&str>) -> Result<Vec<WatchTarget>> {
     let mut targets = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for path in paths {
@@ -49,10 +53,12 @@ pub fn collect_targets(paths: &[PathBuf]) -> Result<Vec<WatchTarget>> {
                         let fname = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                         if fname.starts_with('.')
                             || p.extension().and_then(|e| e.to_str()) == Some("ots")
+                            || is_in_shadow_dir(&p, shadow)
                         {
                             continue;
                         }
-                        let ots_path = PathBuf::from(format!("{}.ots", p.display()));
+                        let managed_root = path.clone();
+                        let ots_path = crate::ots::ots_path_for(&p, &managed_root, shadow);
                         if ots_path.is_file() {
                             add_target(&mut targets, &mut seen, p, ots_path);
                         }
@@ -71,12 +77,13 @@ pub fn collect_targets(paths: &[PathBuf]) -> Result<Vec<WatchTarget>> {
                     eprintln!("note: {} has no sibling data file; skipping", path.display());
                 }
             } else {
-                let ots_path = PathBuf::from(format!("{}.ots", path.display()));
+                let managed_root = crate::ots::managed_root_for(path);
+                let ots_path = crate::ots::ots_path_for(path, &managed_root, shadow);
                 if ots_path.is_file() {
                     add_target(&mut targets, &mut seen, path.clone(), ots_path);
                 } else {
                     eprintln!(
-                        "note: {} has no sibling {}; skipping (nothing to complete)",
+                        "note: {} has no timestamp at {}; skipping (nothing to complete)",
                         path.display(),
                         ots_path.display()
                     );
@@ -88,6 +95,19 @@ pub fn collect_targets(paths: &[PathBuf]) -> Result<Vec<WatchTarget>> {
     }
     Ok(targets)
 }
+
+/// Is `path` inside the shadow directory `(managed-root)/<name>`?
+fn is_in_shadow_dir(path: &Path, shadow: Option<&str>) -> bool {
+    let Some(name) = shadow else { return false };
+    for ancestor in path.ancestors() {
+        if ancestor.file_name().and_then(|n| n.to_str()) == Some(name) {
+            return true;
+        }
+    }
+    false
+}
+
+
 
 fn add_target(
     targets: &mut Vec<WatchTarget>,
@@ -174,7 +194,14 @@ async fn run_one(target: &WatchTarget, timeout: Duration) -> PassOutcome {
 }
 
 /// Atomically write bytes to `path` (tmp + rename, same directory).
+/// Parent directories are created as needed.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("cannot create parent dirs for {}", path.display()))?;
+        }
+    }
     let tmp = path.with_file_name(format!(
         ".{}.tmp.{}",
         path.file_name().unwrap_or_default().to_string_lossy(),
@@ -189,6 +216,8 @@ pub struct WatchConfig {
     pub paths: Vec<PathBuf>,
     pub interval: Duration,
     pub timeout: Duration,
+    /// Shadow directory name (`None` = beside-the-file behavior).
+    pub shadow: Option<String>,
     /// Run exactly one pass, then return.
     pub once: bool,
     /// Exit when every watched file is complete.
@@ -196,7 +225,7 @@ pub struct WatchConfig {
 }
 
 pub async fn watch(config: &WatchConfig) -> Result<i32> {
-    let targets = collect_targets(&config.paths)?;
+    let targets = collect_targets(&config.paths, config.shadow.as_deref())?;
     if targets.is_empty() {
         eprintln!("watch: no timestamp targets found");
         return Ok(2);
@@ -279,7 +308,7 @@ mod tests {
         fs::write(&data, b"hello").unwrap();
         fs::write(&ots, b"ots").unwrap();
 
-        let targets = collect_targets(&[dir.clone()]).unwrap();
+        let targets = collect_targets(&[dir.clone()], None).unwrap();
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].data, data);
         assert_eq!(targets[0].ots, ots);
@@ -292,7 +321,7 @@ mod tests {
         let dir = temp_dir("lonely");
         fs::write(dir.join("lonely.txt"), b"data").unwrap();
 
-        let targets = collect_targets(&[dir.clone()]).unwrap();
+        let targets = collect_targets(&[dir.clone()], None).unwrap();
         assert!(targets.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
@@ -307,7 +336,7 @@ mod tests {
         fs::write(dir.join("visible.txt"), b"data").unwrap();
         fs::write(dir.join("visible.txt.ots"), b"ots").unwrap();
 
-        let targets = collect_targets(&[dir.clone()]).unwrap();
+        let targets = collect_targets(&[dir.clone()], None).unwrap();
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].data, dir.join("visible.txt"));
 
@@ -322,8 +351,44 @@ mod tests {
         fs::write(dir.join("file.txt.ots"), b"ots").unwrap();
 
         // Pass the same file twice: only one target.
-        let targets = collect_targets(&[data.clone(), data.clone()]).unwrap();
+        let targets = collect_targets(&[data.clone(), data.clone()], None).unwrap();
         assert_eq!(targets.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_targets_finds_shadowed_ots() {
+        let dir = temp_dir("shadow-collect");
+        let data = dir.join("file.txt");
+        let shadow_dir = dir.join(".ots-shadow");
+        let ots = shadow_dir.join("file.txt.ots");
+        fs::create_dir_all(&shadow_dir).unwrap();
+        fs::write(&data, b"data").unwrap();
+        fs::write(&ots, b"ots").unwrap();
+
+        let targets = collect_targets(&[dir.clone()], Some(".ots-shadow")).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].data, data);
+        assert_eq!(targets[0].ots, ots);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_targets_finds_nested_shadowed_ots() {
+        let dir = temp_dir("shadow-nested");
+        let nested = dir.join("sub").join("deep");
+        fs::create_dir_all(&nested).unwrap();
+        let data = nested.join("file.txt");
+        let shadow_file = dir.join(".ots-shadow").join("sub").join("deep").join("file.txt.ots");
+        fs::create_dir_all(shadow_file.parent().unwrap()).unwrap();
+        fs::write(&data, b"data").unwrap();
+        fs::write(&shadow_file, b"ots").unwrap();
+
+        let targets = collect_targets(&[dir.clone()], Some(".ots-shadow")).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].ots, shadow_file);
 
         let _ = fs::remove_dir_all(&dir);
     }

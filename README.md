@@ -6,15 +6,20 @@ canonical calendar pool.
 
 It can:
 
-* **manually timestamp individual files** — `ots stamp <file>` writes
-  `<file>.ots` next to the file;
+* **manually timestamp individual files** — `ots stamp <file>` writes the
+  `.ots` next to the file (or, by default, in a shadow directory);
 * **keep completing any pending timestamps for as long as it runs** —
-  `ots watch <file>...` polls each file's calendar and writes the upgraded
+  `ots watch <path>...` polls each file's calendar and writes the upgraded
   `.ots` back to disk as soon as the commitment is anchored in Bitcoin;
 * **keep directories' files timestamped and current** — `ots monitor <dir>`
   scans a directory for file changes since the last scan, verifies each
   changed file's timestamp, and makes a fresh one (retaining the old
-  `.ots` as a backup) if verification fails.
+  `.ots` as a backup) if verification fails;
+* **run that monitor as a daemon with a live status board** — `ots daemon
+  start <dir>...` spawns a background daemon for the given directories and
+  shows the status board (pass counts, current activity, recent log);
+  closing the board detaches while the daemon keeps running; `ots daemon
+  stop <dir>...` shuts the daemon down.
 
 Design notes
 ------------
@@ -30,19 +35,19 @@ The construction faithfully follows the official client
    `sha256(sha256(file) || nonce)`.
 3. Calendars that accept the commitment are merged into the `.ots` as
    attestation branches — the file mirrors the calendar's merkle-tree
-   structure byte-for-break (the `opentimestamps` crate does parsing and
-   serialization, so files round-trip exactly as the reference
-   implementation parses them).
+   structure (the `opentimestamps` crate does parsing and serialization,
+   so files round-trip exactly as the reference implementation parses
+   them).
 
 Chain verification — checking the Bitcoin block header itself — is **not**
 performed: the tool reports Bitcoin attestations structurally, like the
 official client's `--no-bitcoin` mode. Use the official `ots verify` for a
 full check against a Bitcoin node.
 
-The wire format follows the reference implementation's construction, so files
-created here parse in the official tools. Byte-for-byte identical output is
-not guaranteed (branch ordering may differ); both files are valid `.ots`
-files that verify the same way.
+The wire format follows the reference implementation's construction, so
+files created here parse in the official tools. Byte-for-byte identical
+output is not guaranteed (branch ordering may differ); both files are
+valid `.ots` files that verify the same way.
 
 Build
 -----
@@ -58,25 +63,67 @@ Commands
 
 ```
 ots stamp   <file> [--ots <path>] [--calendars <list>] [--force] [--json]
-ots status  <file> [--ots <path>] [--json]
-ots upgrade <file> [--ots <path>] [--json]
-ots verify  <file> [--ots <path>] [--json]
+                                    [--no-shadow | --shadow-dir <name>]
+ots status  <file> [--ots <path>] [--json] [--no-shadow | --shadow-dir <name>]
+ots upgrade <file> [--ots <path>] [--json] [--no-shadow | --shadow-dir <name>]
+ots verify  <file> [--ots <path>] [--json] [--no-shadow | --shadow-dir <name>]
 ots watch   <path>... [--once] [--exit-when-complete] [--interval <secs>]
+                                    [--no-shadow | --shadow-dir <name>]
 ots monitor <dir>... [--once] [--interval <secs>] [--calendars <list>]
+                                    [--no-shadow | --shadow-dir <name>]
+ots daemon start <dir>... [--interval <secs>] [--timeout <secs>]
+                                    [--calendars <list>]
+                                    [--no-shadow | --shadow-dir <name>]
+ots daemon status <dir>... [--no-shadow | --shadow-dir <name>]
+ots daemon stop <dir>... [--no-shadow | --shadow-dir <name>]
 ```
+
+### Shadow directories
+
+By default every `.ots` file lives in a **shadow directory** inside the
+managed directory — `<managed-root>/.ots-shadow/<relative-path>.ots` —
+keeping the data directories clean. Hidden state files (`.ots-monitor-state.json`
+for `monitor`, `.ots-daemon.json` / `.ots-daemon.log` for `daemon`) live in the
+same shadow directory. `--no-shadow` disables the feature (beside-the-file);
+`--shadow-dir <name>` changes the directory name (default `.ots-shadow`,
+env: `OTS_SHADOW_DIR`). `--ots <path>` always overrides placement.
 
 ### Manual timestamping
 
 ```sh
-ots stamp report.pdf         # writes report.pdf.ots
+ots stamp report.pdf         # shadow-mode: report.pdf.ots lands in
+                             #  <parent>/.ots-shadow/report.pdf.ots
 ots status report.pdf        # shows digest match + pending calendars
 ots upgrade report.pdf       # try to complete now (exit 3 while pending)
 ```
 
 `stamp` refuses to overwrite an existing `.ots` unless `--force` is passed.
 Default calendars: `https://a.pool.opentimestamps.org` and
-`https://b.pool.opentimestamps.org`. Use `--calendars` to add or replace
-them (comma-separated or repeated).
+`https://b.pool.opentimestamps.org`. Use `--calendars` to add or replace them
+(comma-separated or repeated).
+
+### Auto-complete while running (`watch`)
+
+```sh
+ots watch documents/          # watch a directory recursively
+ots watch report.pdf notes/   # any mix of files, .ots files and directories
+```
+
+Each pass, every watched file's `.ots` is verified and re-queried against
+its calendar. If a commitment has been anchored in Bitcoin, the `.ots` is
+rewritten atomically and the file is reported complete.
+
+* `--once` — run exactly one pass, then exit.
+* `--exit-when-complete` — exit once every watched target is complete.
+* `--interval <secs>` — seconds between passes (default 300).
+* `--timeout <secs>` — per-request HTTP timeout (default 30).
+
+Exit codes: `0` = all complete, `3` = still pending, `1` = errors,
+`2` = nothing to watch. `watch` runs forever until interrupted (Ctrl-C)
+unless `--once` or `--exit-when-complete` is given.
+
+*Hidden files and `.ots` files themselves are skipped during directory
+walks* (including atomic-write temp files and the shadow directory).
 
 ### Keep directories current (`monitor`)
 
@@ -96,35 +143,40 @@ if verification fails:
 * a fresh timestamp is created and installed as the file's `.ots`.
 
 Files that were deleted are dropped from the state (their `.ots` files are
-left in place). The state lives in a hidden `.ots-monitor-state.json` inside
-the watched directory (skipped by all walks), updated atomically after each
-pass. Exit codes: `0` = every watched file is verified or was
+left in place). The state lives in the shadow directory
+(`<dir>/.ots-shadow/.ots-monitor-state.json`), rewritten atomically after
+each pass. Exit codes: `0` = every watched file is verified or was
 stamped/re-stamped; `1` = errors (read/stamp/write failures — the failed
 file is kept in the state so the next pass retries it); `2` = nothing to
 watch.
 
-### Auto-complete while running (`watch`)
+### Daemon mode (`daemon`)
 
 ```sh
-ots watch documents/          # watch a directory recursively
-ots watch report.pdf notes/   # any mix of files, .ots files and directories
+ots daemon start <dir>...     # start (or re-attach) the daemon
+ots daemon status <dir>...    # reattach to the live status board
+ots daemon stop <dir>...      # shut the daemon down (TERM, then KILL)
 ```
 
-Each pass, every watched file's `.ots` is verified and re-queried against
-its calendar. If a commitment has been anchored in Bitcoin, the `.ots` is
-rewritten atomically and the file is reported complete.
+`start` spawns the daemon as a detached background process (its state lives
+in the shadow directory of the first watched directory: `.ots-daemon.json`
++ `.ots-daemon.log`) and attaches the **status board** showing the daemon's
+current pass, activity, error/change counts and recent log lines.
 
-* `--once` — run exactly one pass, then exit.
-* `--exit-when-complete` — exit once every watched target is complete.
-* `--interval <secs>` — seconds between passes (default 300).
-* `--timeout <secs>` — per-request HTTP timeout (default 30).
+* **Close the board**: `q`, `Esc` or `Ctrl-C` — detaches back to the shell
+  while the daemon keeps running.
+* **Re-attach**: run `ots daemon status <dir>` (the board comes back —
+  it works only while the daemon is running; otherwise it reports the
+  state and exits non-zero).
+* **Shut down from the board**: press `s` — sends `TERM` to the daemon
+  (falls back to `KILL` after 10 s), then detaches. `ots daemon stop <dir>`
+  does the same from the shell.
+* **Non-TTY environments** (pipes, cron, scripts): the board prints the
+  current status once and exits — `status` prints the JSON-able summary
+  and returns 0 when the daemon is running.
 
-Exit codes: `0` = all complete, `3` = still pending, `1` = errors,
-`2` = nothing to watch, `4` is not used. `watch` runs forever until
-interrupted (Ctrl-C) unless `--once` or `--exit-when-complete` is given.
-
-*Hidden files and `.ots` files themselves are skipped during directory
-walks* (including atomic-write temp files).
+Exit codes: `start` = the board's code; `status` = 0 running, 3 not;
+`stop` = 0 stopped, 3 not running.
 
 JSON output: `--json` on `stamp`, `status`, `upgrade`, and `verify` prints
 a single JSON object on stdout for scripting.
@@ -137,19 +189,15 @@ Status / exit codes:
 | `verify` | complete + match      | match, unconfirmed | mismatch / parse error     |
 | `upgrade`| completed             | still pending      | error                      |
 | `monitor`| all verified/stamped  | —                  | errors                     |
+| `daemon` | board detached/ready  | not running        | errors                     |
 
 Tests
 -----
 
 ```sh
 cargo test                  # unit + end-to-end (mock calendar, offline)
-./test/ots_test.sh          # offline CLI smoke tests (10 checks)
+./test/ots_test.sh          # offline CLI smoke tests (13 checks)
 ```
-
-Monitor integration tests (new-file stamp, unchanged pass-through,
-content-change re-stamp with backup retention, deletion, corrupt-`.ots`
-repair) live in `tests/monitor_e2e.rs` and run against the same in-process
-mock calendar.
 
 The end-to-end tests spin up an in-process mock calendar and exercise the
 real HTTP code paths — no network needed. Live verification against the
@@ -160,10 +208,16 @@ Development layout
 ------------------
 
 ```
-src/ots.rs      core protocol — stamp / inspect / upgrade
-src/watch.rs    daemon loop — collect targets, run passes, write results
-src/main.rs     clap CLI
-tests/e2e.rs    mock-calendar end-to-end tests
+src/ots.rs       core protocol — stamp / inspect / upgrade + shadow-path helpers
+src/watch.rs     watch daemon — complete pending timestamps
+src/monitor.rs   monitor — track file changes, re-stamp failures
+src/daemon.rs    background daemon — status board + lifecycle
+src/main.rs      clap CLI (global shadow flags)
+tests/e2e.rs     stamp/upgrade e2e (mock calendar)
+tests/monitor_e2e.rs  monitor e2e: new file, unchanged pass-through, change
+                     re-stamp with backup retention, deletion, corrupt-.ots
+                     repair, shadow-directory mode
+tests/common/    shared mock calendar
 test/ots_test.sh  offline CLI smoke tests
 examples/       make-fixture (offline pending-stamp generator), dump-ots
 ```

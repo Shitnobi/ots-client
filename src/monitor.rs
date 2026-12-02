@@ -23,6 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context};
 
 use crate::ots;
+use crate::ots::ots_path_for;
 use crate::watch;
 
 /// Hidden state file name (skipped by directory walks).
@@ -58,12 +59,15 @@ impl MonitorState {
     }
 }
 
-pub fn state_path(dir: &Path) -> PathBuf {
-    dir.join(STATE_FILE)
+pub fn state_path(dir: &Path, shadow: Option<&str>) -> PathBuf {
+    match shadow {
+        Some(name) => dir.join(name).join(STATE_FILE),
+        None => dir.join(STATE_FILE),
+    }
 }
 
-pub fn load_state(dir: &Path) -> anyhow::Result<MonitorState> {
-    let path = state_path(dir);
+pub fn load_state(dir: &Path, shadow: Option<&str>) -> anyhow::Result<MonitorState> {
+    let path = state_path(dir, shadow);
     let raw = match std::fs::read_to_string(&path) {
         Ok(r) => r,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -79,12 +83,12 @@ pub fn load_state(dir: &Path) -> anyhow::Result<MonitorState> {
     Ok(state)
 }
 
-pub fn save_state(dir: &Path, state: &MonitorState) -> anyhow::Result<()> {
+pub fn save_state(dir: &Path, shadow: Option<&str>, state: &MonitorState) -> anyhow::Result<()> {
     let mut state = state.clone();
     state.version = 1;
     let json = serde_json::to_string_pretty(&state)?;
-    watch::atomic_write(&state_path(dir), json.as_bytes())
-        .with_context(|| format!("cannot write {}", state_path(dir).display()))
+    watch::atomic_write(&state_path(dir, shadow), json.as_bytes())
+        .with_context(|| format!("cannot write {}", state_path(dir, shadow).display()))
 }
 
 /// Collect regular files under `root`, recursively, skipping hidden files,
@@ -181,7 +185,10 @@ pub async fn run_pass(
     state: &mut MonitorState,
     calendars: &[String],
     timeout: Duration,
+    shadow: Option<&str>,
+    on_file: Option<&mut dyn FnMut(&str, &str)>,
 ) -> anyhow::Result<Vec<MonitorOutcome>> {
+    let mut on_file = on_file;
     state.version = 1;
     let files = collect_files(root)?;
 
@@ -203,8 +210,10 @@ pub async fn run_pass(
 
     for (rel, (size, mtime_ns, path)) in &current {
         let rel = rel.clone();
-        let ots_path = PathBuf::from(format!("{}.ots", path.display()));
+        let ots_path = ots_path_for(path, root, shadow);
         let ots_exists = ots_path.exists();
+
+        let _ = on_file.as_mut();
 
         // 1. Cheap skip: same size+mtime as last pass and .ots still there.
         if let Some(prev) = state.files.get(&rel) {
@@ -216,6 +225,10 @@ pub async fn run_pass(
                 });
                 continue;
             }
+        }
+
+        if let Some(cb) = on_file.as_mut() {
+            cb("checking", &rel);
         }
 
         // 2. Read + hash.
@@ -272,6 +285,9 @@ pub async fn run_pass(
         }
 
         // 3. Verification failed → re-stamp (retain old .ots).
+        if let Some(cb) = on_file.as_mut() {
+            cb(if had_prior { "re-stamping" } else { "stamping" }, &rel);
+        }
         let old_status = if ots_exists {
             match std::fs::read(&ots_path) {
                 Ok(bytes) => match ots::inspect(&bytes, Some(&data)) {
@@ -379,6 +395,8 @@ pub struct MonitorConfig {
     pub timeout: Duration,
     /// Calendars used for new stamps (the same list as `ots stamp`).
     pub calendars: Vec<String>,
+    /// Shadow directory name (`None` = beside-the-file behavior).
+    pub shadow: Option<String>,
     /// Run exactly one pass, then exit.
     pub once: bool,
 }
@@ -398,7 +416,7 @@ pub async fn monitor_run(config: &MonitorConfig) -> anyhow::Result<i32> {
     let mut states: Vec<(PathBuf, MonitorState)> = Vec::new();
     for root in &config.roots {
         eprintln!("monitor: watching {}", root.display());
-        states.push((root.clone(), load_state(root)?));
+        states.push((root.clone(), load_state(root, config.shadow.as_deref())?));
     }
 
     let mut pass = 0u32;
@@ -408,8 +426,8 @@ pub async fn monitor_run(config: &MonitorConfig) -> anyhow::Result<i32> {
         let mut total_changes = 0usize;
         let mut total_files = 0usize;
         for (root, state) in &mut states {
-            let outcomes = run_pass(root, state, &config.calendars, config.timeout).await?;
-            save_state(root, state)?;
+            let outcomes = run_pass(root, state, &config.calendars, config.timeout, config.shadow.as_deref(), None).await?;
+            save_state(root, config.shadow.as_deref(), state)?;
 
             for outcome in &outcomes {
                 match outcome.state.as_str() {
@@ -458,8 +476,8 @@ mod tests {
             "a.txt".into(),
             FileRecord { size: 1, mtime_ns: 2, sha256: "aa".into() },
         );
-        save_state(&dir, &state).unwrap();
-        let loaded = load_state(&dir).unwrap();
+        save_state(&dir, None, &state).unwrap();
+        let loaded = load_state(&dir, None).unwrap();
         assert_eq!(loaded.files.get("a.txt").unwrap().sha256, "aa");
         let _ = fs::remove_dir_all(&dir);
     }

@@ -86,7 +86,7 @@ code=0
 # 7. stamp refuses to overwrite an existing .ots without --force. This path
 # must refuse *before* touching the network.
 code=0
-"$OTS" stamp "$FIXDIR/file.txt" --ots "$FIXDIR/file.txt.ots" >/dev/null 2>&1 || code=$?
+"$OTS" stamp "$FIXDIR/file.txt" >/dev/null 2>&1 || code=$?
 [ "$code" != "0" ] && ok "stamp refuses to overwrite without --force" || bad "stamp should refuse overwrite"
 
 echo

@@ -34,7 +34,7 @@ async fn new_file_in_empty_dir_is_stamped() {
     std::fs::write(dir.join("note.txt"), data).unwrap();
 
     let mut state = MonitorState::with_version();
-    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10))
+    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
         .await
         .unwrap();
     assert_eq!(outcomes.len(), 1);
@@ -64,15 +64,15 @@ async fn unchanged_file_passes_through_without_restamping() {
 
     // First pass: stamps.
     let mut state = MonitorState::with_version();
-    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10))
+    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
         .await
         .unwrap();
     assert_eq!(o1[0].state, "stamped");
-    monitor::save_state(&dir, &state).unwrap();
+    monitor::save_state(&dir, None, &state).unwrap();
 
     // Simulate a restart: reload state from disk.
-    let mut state = monitor::load_state(&dir).unwrap();
-    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10))
+    let mut state = monitor::load_state(&dir, None).unwrap();
+    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
         .await
         .unwrap();
     assert_eq!(o2[0].state, "unchanged");
@@ -91,19 +91,19 @@ async fn changed_file_is_restamped_and_old_ots_retained() {
     std::fs::write(dir.join("doc.txt"), data_v1).unwrap();
 
     let mut state = MonitorState::with_version();
-    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10))
+    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
         .await
         .unwrap();
     assert_eq!(o1[0].state, "stamped");
-    monitor::save_state(&dir, &state).unwrap();
+    monitor::save_state(&dir, None, &state).unwrap();
 
     // Let the mtime change, then overwrite with new content.
     tokio::time::sleep(Duration::from_millis(5)).await;
     let data_v2 = b"version 2 changed";
     std::fs::write(dir.join("doc.txt"), data_v2).unwrap();
 
-    let mut state = monitor::load_state(&dir).unwrap();
-    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10))
+    let mut state = monitor::load_state(&dir, None).unwrap();
+    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
         .await
         .unwrap();
     assert_eq!(o2.len(), 1);
@@ -140,17 +140,17 @@ async fn deleted_file_is_dropped_from_state() {
     std::fs::write(dir.join("gone.txt"), b"doomed").unwrap();
 
     let mut state = MonitorState::with_version();
-    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10))
+    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
         .await
         .unwrap();
     assert_eq!(o1[0].state, "stamped");
-    monitor::save_state(&dir, &state).unwrap();
+    monitor::save_state(&dir, None, &state).unwrap();
     assert!(state.files.contains_key("gone.txt"));
 
     std::fs::remove_file(dir.join("gone.txt")).unwrap();
     // The .ots remains — nothing is deleted silently.
-    let mut state = monitor::load_state(&dir).unwrap();
-    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10))
+    let mut state = monitor::load_state(&dir, None).unwrap();
+    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
         .await
         .unwrap();
     assert_eq!(o2.len(), 1);
@@ -173,7 +173,7 @@ async fn new_file_with_already_valid_ots_is_verified_not_restamped() {
     std::fs::write(ots_path_for(&dir, "ready.txt"), &ots_bytes).unwrap();
 
     let mut state = MonitorState::with_version();
-    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10))
+    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
         .await
         .unwrap();
     assert_eq!(outcomes.len(), 1);
@@ -196,7 +196,7 @@ async fn corrupt_ots_is_replaced_and_retained() {
     std::fs::write(ots_path_for(&dir, "victim.txt"), garbage).unwrap();
 
     let mut state = MonitorState::with_version();
-    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10))
+    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
         .await
         .unwrap();
     assert_eq!(outcomes[0].state, "stamped");
@@ -216,5 +216,119 @@ async fn corrupt_ots_is_replaced_and_retained() {
     )
     .unwrap();
     assert_eq!(status.digest_matches, Some(true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ── Shadow directory mode ───────────────────────────────────────────────
+
+#[tokio::test]
+async fn shadow_mode_new_file_is_stamped_into_shadow_dir() {
+    let mock = MockCalendar::start();
+    let cals = vec![mock.base_url.clone()];
+    let dir = temp_dir("shadow-new");
+    let data = b"shadowed content";
+    std::fs::write(dir.join("note.txt"), data).unwrap();
+
+    let mut state = MonitorState::with_version();
+    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None)
+        .await
+        .unwrap();
+    assert_eq!(outcomes[0].state, "stamped");
+
+    // .ots must live in the shadow dir, NOT beside the file.
+    assert!(!dir.join("note.txt.ots").exists(), ".ots must not live beside the file");
+    let ots_path = dir.join(".ots-shadow").join("note.txt.ots");
+    assert!(ots_path.is_file(), ".ots must live in the shadow dir");
+
+    let status = ots::inspect(&std::fs::read(&ots_path).unwrap(), Some(data)).unwrap();
+    assert_eq!(status.digest_matches, Some(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn shadow_mode_change_restamps_with_backup_in_shadow_dir() {
+    let mock = MockCalendar::start();
+    let cals = vec![mock.base_url.clone()];
+    let dir = temp_dir("shadow-change");
+    let v1 = b"v1";
+    std::fs::write(dir.join("doc.txt"), v1).unwrap();
+
+    let mut state = MonitorState::with_version();
+    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None)
+        .await
+        .unwrap();
+    assert_eq!(o1[0].state, "stamped");
+    monitor::save_state(&dir, Some(".ots-shadow"), &state).unwrap();
+
+    let v2 = b"v2 shadow changed";
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    std::fs::write(dir.join("doc.txt"), v2).unwrap();
+
+    let mut state = monitor::load_state(&dir, Some(".ots-shadow")).unwrap();
+    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None)
+        .await
+        .unwrap();
+    assert_eq!(o2[0].state, "re-stamped");
+
+    // Old .ots must be retained inside the shadow dir as a backup.
+    let bak = std::fs::read_dir(dir.join(".ots-shadow"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .find(|e| e.file_name().to_string_lossy().contains(".ots.bak."))
+        .expect("expected an .ots.bak.* backup inside the shadow dir");
+    assert!(bak.file_name().to_string_lossy().starts_with("doc.txt.ots.bak."));
+
+    // No .ots beside the file.
+    assert!(!dir.join("doc.txt.ots").exists());
+    let v2_status = ots::inspect(
+        &std::fs::read(dir.join(".ots-shadow").join("doc.txt.ots")).unwrap(),
+        Some(v2),
+    )
+    .unwrap();
+    assert_eq!(v2_status.digest_matches, Some(true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn shadow_mode_state_lives_inside_shadow_dir() {
+    let mock = MockCalendar::start();
+    let cals = vec![mock.base_url.clone()];
+    let dir = temp_dir("shadow-state");
+    std::fs::write(dir.join("a.txt"), b"x").unwrap();
+
+    let mut state = MonitorState::with_version();
+    let _ = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None)
+        .await
+        .unwrap();
+    monitor::save_state(&dir, Some(".ots-shadow"), &state).unwrap();
+
+    // State file must be inside the shadow dir, not beside the data.
+    assert!(dir.join(".ots-shadow").join(".ots-monitor-state.json").is_file());
+    assert!(!dir.join(".ots-monitor-state.json").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn shadow_mode_nested_files_mirror_paths() {
+    let mock = MockCalendar::start();
+    let cals = vec![mock.base_url.clone()];
+    let dir = temp_dir("shadow-nested");
+    let nested = dir.join("a").join("b");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("deep.txt"), b"nested").unwrap();
+
+    let mut state = MonitorState::with_version();
+    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None)
+        .await
+        .unwrap();
+    assert_eq!(outcomes[0].state, "stamped");
+
+    let ots = dir.join(".ots-shadow").join("a").join("b").join("deep.txt.ots");
+    assert!(ots.is_file(), "expected nested shadow path: {:?}", ots);
+    assert!(!nested.join("deep.txt.ots").exists());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

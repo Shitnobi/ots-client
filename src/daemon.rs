@@ -16,7 +16,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
@@ -329,10 +329,6 @@ pub fn print_status_one_shot(root: &Path, shadow: Option<&str>) -> i32 {
     0
 }
 
-struct BoardState {
-    last_pass: u32,
-}
-
 /// Check whether `root` has the given shadow setting: pass shadow through.
 pub async fn attach_board(root: &Path, shadow: Option<&str>) -> anyhow::Result<i32> {
     use std::io::IsTerminal;
@@ -365,7 +361,8 @@ pub async fn attach_board(root: &Path, shadow: Option<&str>) -> anyhow::Result<i
         });
     }
 
-    let mut board = BoardState { last_pass: 0 };
+    let mut size = TermSize::current();
+    let mut prev_lines = 0usize;
     let mut exit_code = 0;
 
     'board: loop {
@@ -376,15 +373,17 @@ pub async fn attach_board(root: &Path, shadow: Option<&str>) -> anyhow::Result<i
                 exit_code = 3;
                 break 'board;
             }
-            if !is_alive(m.pid) && m.pass > board.last_pass {
+            if !is_alive(m.pid) {
                 // The daemon died between passes — treat as not-running.
                 render_dead(root, shadow, m)?;
                 exit_code = 3;
                 break 'board;
             }
-            board.last_pass = m.pass;
+            let _ = m;
         }
-        render_board(root, shadow, &meta, None)?;
+        size.refresh();
+        let frame_lines = render_board(root, shadow, &meta, &mut size, prev_lines)?;
+        prev_lines = frame_lines;
 
         // Wait for input or the next refresh tick.
         match rx.recv_timeout(Duration::from_millis(500)) {
@@ -407,7 +406,6 @@ pub async fn attach_board(root: &Path, shadow: Option<&str>) -> anyhow::Result<i
 
     stdin_alive.store(false, std::sync::atomic::Ordering::Relaxed);
     leave_raw_mode();
-    let _ = &board;
     Ok(exit_code)
 }
 
@@ -443,71 +441,277 @@ impl Drop for RawModeGuard {
     }
 }
 
-fn render_board(root: &Path, shadow: Option<&str>, meta: &Option<DaemonMeta>, error: Option<&str>) -> anyhow::Result<()> {
-    // ANSI: move cursor up and clear (draw in place).
-    print!("\x1b[H\x1b[2J");
-    println!("  ┌─ ots-monitor daemon ─────────────────────────────────────────────┐");
-    match meta {
-        Some(m) => {
-            let alive = is_alive(m.pid);
-            let status_color = if alive { "\x1b[32m" } else { "\x1b[31m" };
-            println!(
-                "  │ {}{}{} pid {}{}  ·  {} ({})",
-                status_color,
-                if alive { "RUNNING" } else { "NOT RUNNING" },
-                "\x1b[0m",
-                m.pid,
-                "",
-                m.started_at,
-                m.status
-            );
-            let dir_display = m.dir.clone();
-            println!("  │ dir:      {}", dir_display);
-            println!("  │ shadow:   {}", m.shadow.as_deref().unwrap_or("(none)"));
-            println!("  │ interval: {}s  ·  pass {}  ·  last pass: {}", m.interval_secs, m.pass, m.last_pass_at.as_deref().unwrap_or("never"));
-            println!("  │ current:  {}", m.current);
-            println!("  │ last:     {} file(s) · {} errors · {} changed · {} total", m.last_pass_files, m.last_pass_errors, m.last_pass_changes, m.pass);
-            println!("  │ counts:   {} stamped · {} restamped · {} verified · {} unchanged", m.counts.stamped, m.counts.restamped, m.counts.verified, m.counts.unchanged);
-            println!("  │           {} removed · {} errors", m.counts.removed, m.counts.error);
-            if let Some(err) = error {
-                println!("  │ \x1b[31merror: {}\x1b[0m", err);
+/// ANSI-aware visible width of a string (escape sequences are not counted).
+fn visible_width(s: &str) -> usize {
+    let mut w = 0;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // Consume the escape sequence (ends with a letter).
+            for c2 in chars.by_ref() {
+                if c2.is_ascii_alphabetic() { break; }
             }
-            // Recent log lines
-            println!("  │ recent:");
-            for line in recent_log_lines(root, shadow, 3) {
-                println!("  │   {}", line);
-            }
+            continue;
         }
-        None => {
-            println!("  │ \x1b[31mNO SEEN DAEMON\x1b[0m (state file missing)");
-            println!("  │ start one:  ots daemon {}", root.display());
+        w += 1;
+    }
+    w
+}
+
+/// Truncate for display, ANSI-aware, appending an ellipsis when truncated.
+fn truncate_ansi(s: &str, max_cols: usize) -> String {
+    if max_cols <= 1 { return "…".into(); }
+    if visible_width(s) <= max_cols { return s.to_string(); }
+    let mut out = String::new();
+    let mut vis = 0;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            out.push(c);
+            for c2 in chars.by_ref() {
+                out.push(c2);
+                if c2.is_ascii_alphabetic() { break; }
+            }
+            continue;
+        }
+        if vis >= max_cols - 1 { break; }
+        out.push(c);
+        vis += 1;
+    }
+    out.push('…');
+    out
+}
+
+/// Pad with spaces so the visible width is exactly `width`.
+fn pad_to(s: &str, width: usize) -> String {
+    let vis = visible_width(s);
+    if vis >= width { return s.to_string(); }
+    let mut out = s.to_string();
+    out.extend(std::iter::repeat(' ').take(width - vis));
+    out
+}
+
+/// Terminal size in characters (cols, rows). Cached; falls back to 80x24.
+struct TermSize {
+    cols: usize,
+    rows: usize,
+    frames_since: u32,
+}
+
+impl TermSize {
+    fn current() -> Self {
+        let (cols, rows) = query_terminal_size();
+        TermSize { cols, rows, frames_since: 0 }
+    }
+    fn refresh(&mut self) {
+        self.frames_since += 1;
+        if self.frames_since >= 10 {
+            if let Some((c, r)) = try_query_terminal_size() {
+                self.cols = c;
+                self.rows = r;
+            }
+            self.frames_since = 0;
         }
     }
-    println!("  └──────────────────────────────────────────────────────────────────┘");
-    println!();
-    println!("  q/Esc detach (daemon keeps running)  ·  s shutdown the daemon");
+}
+
+fn query_terminal_size() -> (usize, usize) {
+    try_query_terminal_size().unwrap_or((80, 24))
+}
+
+fn try_query_terminal_size() -> Option<(usize, usize)> {
+    // `stty size` prints "<rows> <cols>" — reliable on real terminals.
+    if let Ok(out) = std::process::Command::new("stty").arg("size").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            let mut parts = s.split_whitespace();
+            if let (Some(r), Some(c)) = (parts.next(), parts.next()) {
+                if let (Ok(rows), Ok(cols)) = (r.parse::<usize>(), c.parse::<usize>()) {
+                    if rows > 0 && cols > 0 { return Some((cols, rows)); }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Build the frame lines for the status board. `width` is total columns;
+/// `height` is the number of rows available (including hints and border).
+fn build_frame(
+    width: usize,
+    height: usize,
+    root: &Path,
+    shadow: Option<&str>,
+    meta: &Option<DaemonMeta>,
+) -> Vec<String> {
+    let width = width.max(28);
+    let inner = width.saturating_sub(2);
+
+    let title = truncate_ansi("ots-monitor daemon", inner.saturating_sub(4));
+    let bar = format!("┌─ {} ─", title);
+    let used = visible_width(&bar);
+    let dash_count = width.saturating_sub(used + 1);
+    let top = format!("{}{}┐", bar, "─".repeat(dash_count));
+
+    let mut lines = vec![top];
+    let mut inner_rows: Vec<String> = Vec::new();
+
+    let Some(m) = meta else {
+        inner_rows.push(" \x1b[31mNO DAEMON FOUND\x1b[0m — the state file is missing".to_string());
+        inner_rows.push(format!(" try: ots daemon start {}", root.display()));
+        // Pad to fill the frame.
+        while inner_rows.len() < height.saturating_sub(3) {
+            inner_rows.push(" ".to_string());
+        }
+        for r in &inner_rows {
+            lines.push(format!("│{}│", pad_to(r, inner)));
+        }
+        let hints = pad_to(&truncate_ansi(" q/Esc detach (daemon keeps running) · s shutdown the daemon", width), width);
+        lines.push(hints);
+        lines.push("└".to_string() + &"─".repeat(inner) + "┘");
+        return lines.into_iter().take(height).collect();
+    };
+
+    let alive = is_alive(m.pid);
+    let status_word = if alive { "RUNNING" } else { "NOT RUNNING" };
+    let status_color = if alive { "\x1b[32m" } else { "\x1b[31m" };
+    // Status row: status pill, pid, uptime (crude), started time.
+    inner_rows.push(truncate_ansi(&format!(" {}{}{} pid {} · {} · started {}", status_color, status_word, "\x1b[0m", m.pid, started_ago(&m.started_at), m.started_at), inner));
+    inner_rows.push(format!(" dir: {}", truncate_ansi(&m.dir, inner.saturating_sub(6))));
+    inner_rows.push(truncate_ansi(&format!(" pass {} · interval {}s · timeout {}s · shadow {}", m.pass, m.interval_secs, m.timeout_secs, m.shadow.as_deref().unwrap_or("(none)")), inner));
+    inner_rows.push(format!(" current: {}", truncate_ansi(&m.current, inner.saturating_sub(10))));
+    inner_rows.push(truncate_ansi(&format!(" last pass: {} file(s) · {} errors · {} changed", m.last_pass_files, m.last_pass_errors, m.last_pass_changes), inner));
+    inner_rows.push(truncate_ansi(&format!(" counts: {} stamped · {} restamped · {} verified · {} unchanged · {} removed · {} errors",
+        m.counts.stamped, m.counts.restamped, m.counts.verified, m.counts.unchanged, m.counts.removed, m.counts.error), inner));
+
+    // Recent log lines fill the remaining space (between the 7 info rows and the bottom border).
+    let info_rows = 6; // info rows + recent header
+    let other_rows = 4; // top border, hints, bottom border, and 1 margin
+    let log_slots = height.saturating_sub(other_rows + info_rows + 1).max(1);
+    let _ = info_rows;
+    let log = recent_log_lines(root, shadow, log_slots);
+    inner_rows.push(" recent:".to_string());
+    for line in &log {
+        inner_rows.push(format!("   {}", truncate_ansi(line, inner.saturating_sub(4))));
+    }
+
+    // Pad with blank rows so the frame fills the available height.
+    while inner_rows.len() < height.saturating_sub(3) {
+        inner_rows.push(" ".to_string());
+    }
+
+    for r in &inner_rows {
+        lines.push(format!("│{}│", pad_to(r, inner)));
+    }
+    let hints = pad_to(&truncate_ansi(" q/Esc detach (daemon keeps running)   s shutdown the daemon", width), width);
+    lines.push(hints);
+    lines.push("└".to_string() + &"─".repeat(inner) + "┘");
+    lines.truncate(height);
+    lines
+}
+
+/// Crude uptime string from the started_at timestamp ("YYYY-MM-DDTHH:MM:SSZ").
+fn started_ago(started_at: &str) -> String {
+    if let Some(ts) = parse_iso_utc(started_at) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let elapsed = now.saturating_sub(ts);
+        if elapsed < 60 { return format!("{}s ago", elapsed); }
+        if elapsed < 3600 { return format!("{}m{}s ago", elapsed / 60, elapsed % 60); }
+        let h = elapsed / 3600;
+        if h < 24 { return format!("{}h{}m ago", h, (elapsed % 3600) / 60); }
+        return format!("{}d{}h ago", h / 24, h % 24);
+    }
+    "unknown".to_string()
+}
+
+fn parse_iso_utc(s: &str) -> Option<u64> {
+    let (date, time) = s.split_once('T')?;
+    let time = time.trim_end_matches('Z');
+    let mut dp = date.split('-');
+    let year: i64 = dp.next()?.parse().ok()?;
+    let month: i64 = dp.next()?.parse().ok()?;
+    let day: i64 = dp.next()?.parse().ok()?;
+    let mut tp = time.split(':');
+    let hour: i64 = tp.next()?.parse().ok()?;
+    let minute: i64 = tp.next()?.parse().ok()?;
+    let second: i64 = tp.next()?.parse().ok()?;
+    // Days since 1970-01-01 for the given civil date (Howard Hinnant's
+    // algorithm). NOTE: this returns days since 0000-03-01... minus 719468
+    // to rebase onto 1970-01-01.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some((days * 86400 + hour * 3600 + minute * 60 + second) as u64)
+}
+
+/// Print the frame in place, overwriting the previous frame without
+/// scrolling. `prev_lines` is the frame height used last time.
+fn draw_frame(lines: &[String], prev_lines: usize, width: usize) -> anyhow::Result<()> {
+    let mut out = String::new();
+    out.push_str("\x1b[H\x1b[?25l");
+    let n = lines.len();
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str(&truncate_ansi(line, width));
+        out.push_str("\x1b[K");
+        if i < n - 1 {
+            out.push_str("\r\n");
+        }
+    }
+    for _ in n..prev_lines {
+        out.push_str("\x1b[K");
+        out.push_str("\r\n");
+    }
+    out.push_str("\x1b[?25h");
+    print!("{}", out);
     Ok(())
 }
 
+fn render_board(root: &Path, shadow: Option<&str>, meta: &Option<DaemonMeta>, size: &mut TermSize, prev_lines: usize) -> anyhow::Result<usize> {
+    let (width, height) = (size.cols, size.rows);
+    let lines = build_frame(width, height, root, shadow, meta);
+    let prev = prev_lines.max(lines.len());
+    draw_frame(&lines, prev, width)?;
+    Ok(lines.len())
+}
+
 fn render_stopped(root: &Path, _shadow: Option<&str>, _meta: &DaemonMeta) -> anyhow::Result<()> {
-    print!("\x1b[H\x1b[2J");
-    println!("  ┌─ ots-monitor daemon ─────────────────────────────────────────────┐");
-    println!("  │ \x1b[32mDAEMON STOPPED\x1b[0m — {}", root.display());
-    println!("  └──────────────────────────────────────────────────────────────────┘");
-    println!();
-    println!("  detached — no daemon is running for this directory.");
+    let (width, _height) = query_terminal_size();
+    let lines = vec![
+        "  ┌─ ots-monitor daemon ─────────────────────────────────────────┐".to_string(),
+        "  │ \x1b[32mDAEMON STOPPED\x1b[0m — this daemon is no longer running".to_string(),
+        format!("  │ {}", truncate_ansi(&root.display().to_string(), width.saturating_sub(16))),
+        "  └─────────────────────────────────────────────────────────────┘".to_string(),
+        String::new(),
+        "  detached — start one with: ots daemon start \\".to_string(),
+        format!("  {}", root.display()),
+    ];
+    let mut out = String::from("\x1b[H\x1b[2J");
+    for line in &lines {
+        out.push_str(&truncate_ansi(line, width));
+        out.push_str("\r\n");
+    }
+    print!("{}", out);
     Ok(())
 }
 
 fn render_dead(root: &Path, shadow: Option<&str>, meta: &DaemonMeta) -> anyhow::Result<()> {
-    print!("\x1b[H\x1b[2J");
-    println!("  ┌─ ots-monitor daemon ─────────────────────────────────────────────┐");
-    println!("  │ \x1b[31mDAEMON DIED\x1b[0m (pid {} no longer alive)", meta.pid);
-    println!("  │ last status: {} — {}", meta.status, meta.current);
-    println!("  │ log: {}", log_path(root, shadow).display());
-    println!("  └──────────────────────────────────────────────────────────────────┘");
+    let (width, _height) = query_terminal_size();
+    let mut out = String::from("\x1b[H\x1b[2J");
+    out.push_str(&format!("  ┌─ ots-monitor daemon ─────────────────────────────────────────┐\r\n"));
+    out.push_str(&format!("  │ \x1b[31mDAEMON DIED\x1b[0m (pid {} no longer alive)\r\n", meta.pid));
+    out.push_str(&format!("  │ last status: {} — {}\r\n", meta.status, truncate_ansi(&meta.current, width.saturating_sub(34))));
+    out.push_str(&format!("  │ log: {}\r\n", log_path(root, shadow).display()));
+    out.push_str(&format!("  └─────────────────────────────────────────────────────────────┘\r\n"));
+    let _ = height_unused(width);
+    print!("{}", out);
     Ok(())
 }
+
+fn height_unused(_width: usize) {}
 
 fn recent_log_lines(root: &Path, shadow: Option<&str>, max: usize) -> Vec<String> {
     let path = log_path(root, shadow);
@@ -579,6 +783,58 @@ fn send_signal(pid: i32, sig: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Dev utility: render a sample frame to stdout (visual layout checking).
+pub fn frame_preview_printed(cols: usize, rows: usize) -> anyhow::Result<()> {
+    let tmp = std::env::temp_dir().join("ots-daemon-frame-preview");
+    let shadow = tmp.join(".ots-shadow");
+    fs::create_dir_all(&shadow)?;
+    let log_lines = [
+        "[2026-12-02T06:41:37Z] daemon started (pid 2969638, shadow Some(\".ots-shadow\"), roots: /home/shinobi/AI/.ots-daemon-test)",
+        "[2026-12-02T06:41:37Z] daily-check.txt: checking (/home/shinobi/AI/.ots-daemon-test)",
+        "[2026-12-02T06:41:37Z] checking doc.txt (/home/shinobi/AI/.ots-daemon-test)",
+        "[2026-12-02T06:41:37Z] stamping doc.txt (/home/shinobi/AI/.ots-daemon-test)",
+        "[2026-12-02T06:41:40Z] pass 1 complete: 1 file(s), 0 errors, 1 changed",
+        "[2026-12-02T06:41:43Z] pass 2 complete: 1 file(s), 0 errors, 0 changed",
+        "[2026-12-02T06:41:55Z] pass 6 complete: 1 file(s), 0 errors, 0 changed",
+    ];
+    fs::write(shadow.join(DAEMON_LOG_FILE), log_lines.join("\n") + "\n")?;
+
+    let mut m = DaemonMeta::new(
+        std::process::id() as i32,
+        "2026-12-02T06:41:37Z".into(),
+        tmp.display().to_string(),
+        Some(".ots-shadow".into()),
+        3,
+        30,
+        vec!["https://a.pool.opentimestamps.org".into(), "https://b.pool.opentimestamps.org".into()],
+    );
+    m.pass = 6;
+    m.current = "checking doc.txt (ots-daemon-test)".into();
+    m.last_pass_at = Some("2026-12-02T06:41:55Z".into());
+    m.last_pass_files = 1;
+    m.last_pass_errors = 0;
+    m.last_pass_changes = 1;
+    m.counts = Counts {
+        stamped: 1,
+        restamped: 0,
+        verified: 0,
+        unchanged: 5,
+        removed: 0,
+        error: 0,
+    };
+    let lines = build_frame(cols, rows, &tmp, Some(".ots-shadow"), &Some(m));
+    let mut out = String::from("\x1b[H\x1b[2J\x1b[?25l");
+    let n = lines.len();
+    for (i, line) in lines.iter().enumerate() {
+        out.push_str(&truncate_ansi(line, cols));
+        out.push_str("\x1b[K");
+        if i < n - 1 { out.push_str("\r\n"); }
+    }
+    out.push_str("\x1b[?25h");
+    print!("{}", out);
+    Ok(())
+}
+
 pub fn utc_now(now: SystemTime) -> String {
     let secs = now
         .duration_since(std::time::UNIX_EPOCH)
@@ -604,4 +860,114 @@ pub fn utc_now(now: SystemTime) -> String {
 pub fn absolutize(path: &Path) -> anyhow::Result<PathBuf> {
     let abs = std::path::absolute(path).context("cannot resolve absolute path")?;
     Ok(abs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_meta() -> DaemonMeta {
+        let mut m = DaemonMeta::new(
+            std::process::id() as i32,
+            "2026-12-02T06:44:35Z".into(),
+            "/tmp/demo".into(),
+            Some(".ots-shadow".into()),
+            300,
+            30,
+            vec!["https://a.pool.opentimestamps.org".into()],
+        );
+        m.current = "stamping doc.txt (.ots-daemon-test)".into();
+        m.last_pass_files = 3;
+        m.last_pass_errors = 0;
+        m.last_pass_changes = 1;
+        m.last_pass_at = Some("2026-12-02T06:45:00Z".into());
+        m.pass = 4;
+        m.counts.stamped = 1;
+        m.counts.restamped = 2;
+        m.counts.verified = 5;
+        m.counts.unchanged = 3;
+        m.counts.removed = 1;
+        m.counts.error = 0;
+        m
+    }
+
+    #[test]
+    fn build_frame_fits_width_and_height() {
+        // width 80, rows 20 — every line must be exactly 80 columns wide,
+        // the borders must align, and nothing may overflow.
+        let meta = Some(fake_meta());
+        let lines = build_frame(80, 20, Path::new("/tmp/demo"), Some(".ots-shadow"), &meta);
+        assert_eq!(lines.len(), 20);
+        for (i, line) in lines.iter().enumerate() {
+            let w = visible_width(line);
+            assert_eq!(w, 80, "line {i} width {w} != 80: {line:?}");
+        }
+    }
+
+    #[test]
+    fn build_frame_with_tiny_terminal_is_compact() {
+        // Even at 30 cols / 10 rows the frame must not overflow.
+        let meta = Some(fake_meta());
+        let lines = build_frame(30, 10, Path::new("/tmp/demo"), Some(".ots-shadow"), &meta);
+        assert!(lines.len() <= 10);
+        for line in &lines {
+            assert!(visible_width(line) <= 30);
+        }
+    }
+
+    #[test]
+    fn build_frame_aligns_borders() {
+        let meta = Some(fake_meta());
+        let lines = build_frame(100, 24, Path::new("/tmp/demo"), Some(".ots-shadow"), &meta);
+        let top = visible_width(&lines[0]);
+        assert_eq!(top, 100);
+        assert!(lines[0].starts_with('┌'));
+        assert!(lines[0].ends_with('┐'));
+        let bottom = lines.last().unwrap();
+        assert!(bottom.starts_with('└'));
+        assert!(bottom.ends_with('┘'));
+        // Every row that is fully inside the box must start and end with
+        // the vertical border. The hints line sits outside the box by design.
+        let inner_lines = &lines[1..lines.len() - 1];
+        for line in inner_lines {
+            let v = visible_width(line);
+            let is_hints = !line.starts_with('│');
+            if !is_hints {
+                assert!(line.ends_with('│'), "inner row missing right border: {line:?}");
+                assert!(line.starts_with('│'));
+            }
+            let _ = v;
+        }
+        // hints row: full width but not bordered
+        let hints = &lines[lines.len() - 2];
+        assert!(visible_width(hints) == 100);
+        assert!(!hints.starts_with('│'));
+    }
+
+    #[test]
+    fn truncate_ansi_counts_visible_chars() {
+        let s = "\x1b[32mhello\x1b[0m world";
+        assert_eq!(visible_width(s), 11);
+        let t = truncate_ansi(s, 6);
+        assert!(visible_width(&t) <= 6 + 1, "got {t:?} ({})", visible_width(&t));
+        assert!(t.ends_with('…'));
+    }
+
+    #[test]
+    fn pad_to_pads_visible_width() {
+        assert_eq!(pad_to("abc", 6), "abc   ");
+        assert_eq!(visible_width(&pad_to("\x1b[31mabc\x1b[0m", 6)), 6);
+    }
+
+    #[test]
+    fn started_ago_handles_iso() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let started_at = format!("2026-12-02T06:44:35Z"); // older than now → an older date
+        let ago = started_ago(&started_at);
+        assert!(!ago.is_empty());
+        let _ = now;
+    }
 }

@@ -24,6 +24,18 @@ It can:
 Design notes
 ------------
 
+Concurrency: the monitor pass and the watch pass are built as bounded
+parallel pipelines. Phase 1 walks the tree and skips files whose size +
+mtime haven't changed (no hashing, no I/O). Phase 2 reads and hashes changed
+files in parallel (rayon pool, `parallel_workers()` threads) and verifies
+their `.ots`. Phase 3 stamps the failures, also in parallel — bounded by a
+`Semaphore(parallel_workers())` across all files, so at most `parallel_workers()`
+calendar submissions are in flight at once. `parallel_workers()` is
+40% of available cores (strictly below 50%), capped at 8 — so the tool
+leaves headroom for other work. State is only written after a pass, and
+in atoms, including the `.ots` files themselves.
+
+
 The construction faithfully follows the official client
 (`opentimestamps/opentimestamps-client`, Python) for the single-file case:
 

@@ -332,3 +332,30 @@ async fn shadow_mode_nested_files_mirror_paths() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── Parallel batch stamping (functional coverage of Phase 4) ─────────────
+
+#[tokio::test]
+async fn many_files_stamped_in_parallel_pass_through_all() {
+    let mock = MockCalendar::start();
+    let cals = vec![mock.base_url.clone()];
+    let dir = temp_dir("parallel-stamp");
+    let names: Vec<String> = (0..20).map(|i| format!("f{i:02}.txt")).collect();
+    for (i, name) in names.iter().enumerate() {
+        std::fs::write(dir.join(name), format!("content {i}")).unwrap();
+    }
+
+    let mut state = MonitorState::with_version();
+    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
+        .await
+        .unwrap();
+    assert_eq!(outcomes.len(), 20);
+    for (i, name) in names.iter().enumerate() {
+        let outcome = outcomes.iter().find(|o| o.file == *name).expect("outcome per file");
+        assert_eq!(outcome.state, "stamped", "file {name}: {:?}", outcome.detail);
+        let ots_bytes = std::fs::read(ots_path_for(&dir, name)).unwrap();
+        let status = ots::inspect(&ots_bytes, Some(format!("content {i}").as_bytes())).unwrap();
+        assert_eq!(status.digest_matches, Some(true));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

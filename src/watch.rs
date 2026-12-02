@@ -128,15 +128,34 @@ pub struct PassOutcome {
     pub detail: String,
 }
 
-/// Run one pass over all targets. Returns per-target outcomes.
+/// Run one pass over all targets, each in bounded parallel tasks.
+/// Returns per-target outcomes in input order.
 pub async fn run_pass(
     targets: &[WatchTarget],
     timeout: Duration,
 ) -> Vec<PassOutcome> {
-    let mut outcomes = Vec::new();
+    let workers = crate::monitor::parallel_workers();
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(workers));
+    let mut tasks = Vec::new();
     for target in targets {
-        let outcome = run_one(target, timeout).await;
-        outcomes.push(outcome);
+        let target = target.clone();
+        let semaphore = semaphore.clone();
+        tasks.push(tokio::spawn(async move {
+            let _permit = semaphore.acquire().await.expect("semaphore poisoned");
+            let outcome = run_one(&target, timeout).await;
+            (target, outcome)
+        }));
+    }
+    let mut outcomes = Vec::new();
+    for task in tasks {
+        match task.await {
+            Ok((_target, outcome)) => outcomes.push(outcome),
+            Err(e) => outcomes.push(PassOutcome {
+                file: String::new(),
+                state: "error".into(),
+                detail: format!("task failed: {e}"),
+            }),
+        }
     }
     outcomes
 }

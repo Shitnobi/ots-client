@@ -191,21 +191,35 @@ pub async fn run_daemon(
         let mut total_errors = 0usize;
         let mut total_changes = 0usize;
         let mut total_files = 0usize;
+
+        // Shared meta for live activity updates from inside the parallel
+        // pass loop (the board reads it every 500ms).
+        let meta_ref = std::sync::Arc::new(std::sync::Mutex::new(meta.clone()));
+
         for (dir, mstate) in monitor_states.iter_mut() {
             let shadow_ref = shadow.as_deref();
-            let mut activity_sink = |action: &str, rel: &str| {
-                meta.current = format!("{} {} ({})", action, rel, dir.file_name().unwrap_or_default().to_string_lossy());
-                let _ = save_meta(&root, shadow_ref, &meta);
-                let line = format!("[{}] {} {} ({})", utc_now(SystemTime::now()), action, rel, dir.display());
-                let _ = append_log(&root, shadow_ref, &line);
-            };
+            let dir_for_callback = dir.clone();
+            let root_for_callback = root.clone();
+            let shadow_owned = shadow.clone();
+            let meta_for_callback = meta_ref.clone();
+            let activity_sink: monitor::OnFile = std::sync::Arc::new(std::sync::Mutex::new(
+                move |action: &str, rel: &str| {
+                    {
+                        let mut m = meta_for_callback.lock().unwrap();
+                        m.current = format!("{} {} ({})", action, rel, dir_for_callback.file_name().unwrap_or_default().to_string_lossy());
+                    }
+                    let _ = save_meta(&root_for_callback, shadow_owned.as_deref(), &meta_for_callback.lock().unwrap());
+                    let line = format!("[{}] {} {} ({})", utc_now(SystemTime::now()), action, rel, dir_for_callback.display());
+                    let _ = append_log(&root_for_callback, shadow_owned.as_deref(), &line);
+                },
+            ));
             let outcomes = monitor::run_pass(
                 dir,
                 mstate,
                 &calendars,
                 timeout,
                 shadow_ref,
-                Some(&mut activity_sink),
+                Some(activity_sink),
             )
             .await?;
 
@@ -223,6 +237,10 @@ pub async fn run_daemon(
             }
             monitor::save_state(dir, shadow_ref, mstate)?;
         }
+
+        // Sync the shared meta back out (it may have been touched live).
+        let shared = meta_ref.lock().unwrap();
+        meta.current = shared.current.clone();
 
         meta.current = format!("idle — pass {} complete", meta.pass);
         meta.last_pass_at = Some(utc_now(SystemTime::now()));

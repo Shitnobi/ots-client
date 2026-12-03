@@ -88,6 +88,13 @@ ots daemon start <dir>... [--interval <secs>] [--timeout <secs>]
                                     [--no-shadow | --shadow-dir <name>]
 ots daemon status <dir>... [--no-shadow | --shadow-dir <name>]
 ots daemon stop <dir>... [--no-shadow | --shadow-dir <name>]
+ots batch  <dir>... [--once] [--interval <secs>] [--timeout <secs>]
+                                    [--calendars <list>] [--threshold <n>]
+                                    [--no-shadow | --shadow-dir <name>]
+ots proof <file> [--output <path>] [--json] [--no-shadow | --shadow-dir <name>]
+ots expand <dir>... [--yes] [--no-shadow | --shadow-dir <name>]
+ots prune <dir>... --older-than <duration> --i-understand-proof-loss
+                                    [--no-shadow | --shadow-dir <name>]
 ```
 
 ### Shadow directories
@@ -161,6 +168,68 @@ each pass. Exit codes: `0` = every watched file is verified or was
 stamped/re-stamped; `1` = errors (read/stamp/write failures — the failed
 file is kept in the state so the next pass retries it); `2` = nothing to
 watch.
+
+### Batch stamping (`batch`)
+
+```sh
+ots batch documents/                    # scan recursively (foreground loop)
+ots batch documents/ --once             # single pass
+ots batch documents/ --threshold 20     # batch at 20+ changed files
+```
+
+Per pass, `ots batch` collects new/changed files exactly like `ots monitor`
+(cheap skip, parallel hash + verify). When the set of files needing stamps is **≥ 10**
+(default `--threshold`), it builds ONE local merkle tree (no per-file nonces — the
+calendar only ever sees the batch root), submits only the root to the calendars,
+and writes ONE batch `.ots` plus a JSON manifest to the shadow directory.
+Below threshold, files are stamped individually (identical to `ots monitor`).
+
+Every batch manifest records, per unique content:
+
+- `msg0_hex` (sha256 of contents) + `leaf_hex` (sha256 of the msg0),
+- `size`, `mtime_ns`,
+- `paths` (all relative paths sharing that content — content-deduped).
+
+Per-file proofs are NOT written during batching — they're extracted on
+demand (`ots proof`) or in bulk (`ots expand`).
+
+### Extracting proofs (`proof`)
+
+```sh
+ots proof path/to/file.txt             # writes <file>.ots (shadow dir)
+ots proof path/to/file.txt --json
+```
+
+Looks up the file's content hash in the batch manifests, verifies the leaf
+and root, and writes an ordinary per-file `.ots` — verifiable with the exact
+same checks as everything else. Fails if the file is missing or its content
+has changed since the batch was created.
+
+### Expanding batches into per-file proofs (`expand`)
+
+```sh
+ots expand documents/                  # print estimate only
+ots expand documents/ --yes            # write proofs
+```
+
+Iterates every manifest in the shadow directory, extracts a proof per unique
+path, and prints the total proof bytes (and file count / stale-skip counts)
+before doing anything. The `--yes` flag is REQUIRED to actually write.
+
+### Pruning old batches (`prune`)
+
+```sh
+ots prune documents/ --older-than 30d  # prints a WARNING and aborts
+ots prune documents/ --older-than 30d --i-understand-proof-loss
+```
+
+Batches are retained forever by default. `--older-than <dur>` selects which
+batches to delete. **This requires `--i-understand-proof-loss`:** without it,
+the CLI prints a danger banner (which batches will be deleted and the danger
+of losing proofs) and refuses to proceed. Deleting old batches is irreversible —
+files covered by them can be re-proven only by re-stamping (requires the files
+to still exist and the calendars to work). Per-file `.ots` files written by
+`ots expand` are NOT affected (they stand alone).
 
 ### Daemon mode (`daemon`)
 

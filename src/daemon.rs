@@ -477,6 +477,7 @@ fn visible_width(s: &str) -> usize {
 }
 
 /// Remove ANSI escape sequences, returning the raw text.
+#[allow(dead_code)]
 fn strip_ansi(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars();
@@ -517,6 +518,7 @@ fn truncate_ansi(s: &str, max_cols: usize) -> String {
 }
 
 /// Pad with spaces so the visible width is exactly `width`.
+#[allow(dead_code)]
 fn pad_to(s: &str, width: usize) -> String {
     let vis = visible_width(s);
     if vis >= width { return s.to_string(); }

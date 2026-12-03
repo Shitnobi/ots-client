@@ -142,6 +142,34 @@ pub async fn stamp(
     let nonce = random_bytes(NONCE_BYTES)?;
     let commitment = commitment_from(digest0, &nonce);
 
+    let attestations = submit_to_calendars(&commitment, calendars, timeout).await?;
+
+    let first_step = build_tree_root(digest0, nonce, attestations);
+    let timestamp = Timestamp {
+        start_digest: digest0.to_vec(),
+        first_step,
+    };
+    let file = DetachedTimestampFile {
+        digest_type: DigestType::Sha256,
+        timestamp,
+    };
+
+    let mut out = Vec::new();
+    file.to_writer(&mut out)?;
+    Ok(out)
+}
+
+/// Submit a commitment to every calendar and collect the resulting
+/// attestation steps (fork branches). This is the shared submission helper
+/// used by `stamp` (file mode) and by the batch builder (tree root mode).
+pub async fn submit_to_calendars(
+    commitment: &[u8; 32],
+    calendars: &[String],
+    timeout: std::time::Duration,
+) -> anyhow::Result<Vec<Step>> {
+    if calendars.is_empty() {
+        bail!("no calendars provided");
+    }
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()?;
@@ -150,7 +178,7 @@ pub async fn stamp(
     for uri in calendars {
         let client = client.clone();
         let uri = uri.clone();
-        let commitment = commitment;
+        let commitment = *commitment;
         tasks.push(tokio::spawn(async move {
             submit_to_calendar(&client, &uri, &commitment).await
         }));
@@ -171,20 +199,7 @@ pub async fn stamp(
             last_err.map(|e| format!(" ({e})")).unwrap_or_default()
         );
     }
-
-    let first_step = build_tree_root(digest0, nonce, attestations);
-    let timestamp = Timestamp {
-        start_digest: digest0.to_vec(),
-        first_step,
-    };
-    let file = DetachedTimestampFile {
-        digest_type: DigestType::Sha256,
-        timestamp,
-    };
-
-    let mut out = Vec::new();
-    file.to_writer(&mut out)?;
-    Ok(out)
+    Ok(attestations)
 }
 
 /// Result of inspecting an `.ots` file.

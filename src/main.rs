@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use ots_client::{daemon, monitor, ots, watch};
+use ots_client::{batch, daemon, monitor, ots, watch};
 
 #[derive(Parser)]
 #[command(name = "ots", version, about = "OpenTimestamps client — stamp files, complete pending timestamps, keep directories current")]
@@ -138,6 +138,78 @@ enum Command {
         /// Exit once every watched timestamp is complete
         #[arg(long)]
         exit_when_complete: bool,
+        #[command(flatten)]
+        shadow: ShadowArgs,
+    },
+    /// Batch stamping: collects new/changed files, and once the set reaches
+    /// 10 files, stamps them as a single merkle-rooted batch (one calendar
+    /// submission per batch). Below threshold, files are stamped individually.
+    ///
+    /// `ots batch <dir>... [--once] [--interval <secs>] [--timeout <secs>]
+    ///              [--calendars <list>] [--threshold <n>] [--no-shadow]`
+    Batch {
+        /// Directories to watch recursively
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        /// Seconds between passes (default 300)
+        #[arg(long, env = "OTS_INTERVAL", default_value = "300")]
+        interval: u64,
+        /// Per-calendar HTTP timeout in seconds (for new stamps)
+        #[arg(long, env = "OTS_TIMEOUT", default_value = "30")]
+        timeout: u64,
+        /// Calendar(s) for new stamps (default: the two canonical pools)
+        #[arg(long, env = "OTS_CALENDARS", value_delimiter = ',')]
+        calendars: Option<Vec<String>>,
+        /// Batch threshold (default: 10)
+        #[arg(long, default_value = "10")]
+        threshold: usize,
+        /// Run exactly one pass and exit
+        #[arg(long)]
+        once: bool,
+        #[command(flatten)]
+        shadow: ShadowArgs,
+    },
+    /// Extract a per-file proof from a batch (re-reads current file).
+    ///
+    /// `ots proof <file> [--output <path>] [--json]`
+    Proof {
+        /// The file to extract a proof for (must be in some batch)
+        file: PathBuf,
+        /// Where to write the .ots file (default: shadow dir of the file's parent)
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        shadow: ShadowArgs,
+    },
+    /// Expand all batches in the watched directory(ies) into individual
+    /// per-file .ots files. Prints the total bytes that would be written.
+    /// Requires --yes to actually write.
+    ///
+    /// `ots expand <dir>... [--yes] [--no-shadow]`
+    Expand {
+        /// Directories to scan for batches
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        /// Actually write the proofs (without this, only the estimate is printed)
+        #[arg(long)]
+        yes: bool,
+        #[command(flatten)]
+        shadow: ShadowArgs,
+    },
+    /// Delete old batches in the shadow dir. REQUIRES --i-understand-proof-loss
+    /// and a very explicit warning. Default is keep everything forever.
+    Prune {
+        /// Directories to prune batches from
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        /// Delete batches older than this duration (e.g. "30d", "24h")
+        #[arg(long)]
+        older_than: String,
+        /// Required to actually delete — prints a warning before touching anything
+        #[arg(long)]
+        i_understand_proof_loss: bool,
         #[command(flatten)]
         shadow: ShadowArgs,
     },
@@ -411,6 +483,26 @@ async fn main() -> Result<()> {
             let code = watch::watch(&config).await?;
             std::process::exit(code);
         }
+        Command::Batch { dirs, interval, timeout, calendars, threshold, once, shadow } => {
+            let shadow = shadow.shadow();
+            let code = run_batch_loop(&dirs, shadow.as_deref(), interval, timeout, calendars, threshold, once).await?;
+            std::process::exit(code);
+        }
+        Command::Proof { file, output, json, shadow } => {
+            let shadow = shadow.shadow();
+            let code = run_proof(&file, output.as_deref(), json, shadow.as_deref())?;
+            std::process::exit(code);
+        }
+        Command::Expand { dirs, yes, shadow } => {
+            let shadow = shadow.shadow();
+            let code = run_expand(&dirs, yes, shadow.as_deref())?;
+            std::process::exit(code);
+        }
+        Command::Prune { dirs, older_than, i_understand_proof_loss, shadow } => {
+            let shadow = shadow.shadow();
+            let code = run_prune(&dirs, &older_than, i_understand_proof_loss, shadow.as_deref())?;
+            std::process::exit(code);
+        }
         Command::Daemon { action } => {
             match action {
                 DaemonAction::Start { dirs, interval, timeout, calendars, shadow } => {
@@ -531,4 +623,246 @@ fn daemon_stop(dirs: &[PathBuf], shadow: Option<&str>) -> Result<i32> {
         return Ok(3);
     }
     daemon::do_stop(&root, shadow, &Some(m))
+}
+
+// ───────────────────────────── Batch commands ─────────────────────────────
+
+/// `ots batch <dir>...` — scan + batch-stamp loop. Returns the exit code.
+async fn run_batch_loop(
+    dirs: &[PathBuf],
+    shadow: Option<&str>,
+    interval_secs: u64,
+    timeout_secs: u64,
+    calendars: Option<Vec<String>>,
+    threshold: usize,
+    once: bool,
+) -> Result<i32> {
+    for dir in dirs {
+        if !dir.is_dir() {
+            bail!("{} is not a directory", dir.display());
+        }
+    }
+    let cals = resolve_calendars(calendars);
+
+    // Per-directory state (shared with the monitor's state file name).
+    let mut states: Vec<(PathBuf, monitor::MonitorState)> = Vec::new();
+    for dir in dirs {
+        states.push((dir.clone(), monitor::load_state(dir, shadow)?));
+    }
+
+    let mut pass = 0u32;
+    loop {
+        pass += 1;
+        let mut total_errors = 0usize;
+        let mut total_changes = 0usize;
+        let mut total_files = 0usize;
+        for (root, state) in &mut states {
+            let outcomes = batch::run_batch_pass(
+                root,
+                state,
+                &cals,
+                Duration::from_secs(timeout_secs),
+                shadow,
+                threshold,
+            )
+            .await?;
+            monitor::save_state(root, shadow, state)?;
+
+            for outcome in &outcomes {
+                match outcome.state.as_str() {
+                    "error" => total_errors += 1,
+                    "batched" | "stamped" | "re-stamped" | "removed" => total_changes += 1,
+                    _ => {}
+                }
+                total_files += 1;
+                eprintln!("  [{}] {} — {}", outcome.state, outcome.file, outcome.detail);
+            }
+        }
+        eprintln!(
+            "batch: pass {} — {} file(s), {} errors, {} changed",
+            pass, total_files, total_errors, total_changes
+        );
+
+        let exit_code = if total_errors > 0 { 1 } else { 0 };
+        if once {
+            return Ok(exit_code);
+        }
+        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+    }
+}
+
+/// `ots proof <file>` — extract this file's proof from the batches.
+fn run_proof(file: &Path, output: Option<&Path>, json: bool, shadow: Option<&str>) -> Result<i32> {
+    if !file.is_file() {
+        eprintln!("proof: {} does not exist", file.display());
+        return Ok(1);
+    }
+    let managed_root = ots::managed_root_for(file);
+    let Some((bytes, _manifest, batch_id)) = batch::proof_for_file(&managed_root, shadow, file)? else {
+        eprintln!("proof: {} is not in any batch (stale, changed, or un-batched)", file.display());
+        return Ok(3);
+    };
+
+    let out = output
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| ots::ots_path_for(file, &managed_root, shadow));
+    let data = std::fs::read(file)?;
+    let status = ots::inspect(&bytes, Some(&data))?;
+
+    watch::atomic_write(&out, &bytes)
+        .with_context(|| format!("cannot write {}", out.display()))?;
+
+    let code = if status.is_complete() { 0 } else { 3 };
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "file": file.display().to_string(),
+                "ots": out.display().to_string(),
+                "batch": batch_id,
+                "digest_hex": status.digest_hex,
+                "digest_matches": status.digest_matches,
+                "pending": status.pending,
+                "bitcoin_heights": status.bitcoin_heights,
+                "unknown": status.unknown,
+            }))?
+        );
+    } else {
+        println!("proof:  {}", file.display());
+        println!("ots:    {}", out.display());
+        println!("batch:  {}", batch_id);
+        print_status_human(file.to_str().unwrap_or("file"), &status);
+    }
+    Ok(code)
+}
+
+/// `ots expand <dir>...` — extract every proof from every batch in the dirs.
+fn run_expand(dirs: &[PathBuf], yes: bool, shadow: Option<&str>) -> Result<i32> {
+    let mut total_proofs = 0u64;
+    let mut total_bytes = 0u64;
+    let mut total_skipped = 0u64;
+    let mut total_batches = 0u64;
+    let mut total_batches_errored = 0u64;
+
+    struct Pending {
+        root: PathBuf,
+        proofs: Vec<(String, Vec<u8>)>,
+        #[allow(dead_code)]
+        skipped: Vec<(String, String)>,
+    }
+    let mut all_pending: Vec<Pending> = Vec::new();
+
+    for root in dirs {
+        if !root.is_dir() {
+            bail!("{} is not a directory", root.display());
+        }
+        let (proofs, skipped, batches_checked, batches_errored) = batch::build_all_proofs(root, shadow)?;
+        total_batches += batches_checked as u64;
+        total_batches_errored += batches_errored as u64;
+        let bytes: u64 = proofs.iter().map(|(_, b)| b.len() as u64).sum();
+        total_proofs += proofs.len() as u64;
+        total_bytes += bytes;
+        total_skipped += skipped.len() as u64;
+        all_pending.push(Pending { root: root.clone(), proofs, skipped });
+    }
+
+    println!(
+        "expand: {} proof(s) across {} batch(es) — total {} bytes ({} / {} skipped)",
+        total_proofs,
+        total_batches,
+        total_bytes,
+        total_skipped,
+        total_batches_errored
+    );
+    if !yes {
+        println!("re-run with --yes to write the proofs into the shadow dirs.");
+        return Ok(0);
+    }
+
+    let mut written = 0u64;
+    for pending in &all_pending {
+        for (rel, bytes) in &pending.proofs {
+            let file_path = pending.root.join(rel);
+            let managed_root = ots::managed_root_for(&file_path);
+            let ots_path = ots::ots_path_for(&file_path, &managed_root, shadow);
+            if let Err(e) = watch::atomic_write(&ots_path, bytes) {
+                eprintln!("  error: cannot write {}: {e}", ots_path.display());
+                continue;
+            }
+            written += 1;
+        }
+    }
+
+    println!(
+        "expand: wrote {} proof(s) ({} bytes). {} skipped.",
+        written,
+        total_bytes,
+        total_skipped
+    );
+    Ok(if total_batches_errored > 0 { 1 } else { 0 })
+}
+
+/// `ots prune <dir>...` — delete old batches (requires explicit acknowledgement).
+fn run_prune(dirs: &[PathBuf], older_than: &str, i_understand_proof_loss: bool, shadow: Option<&str>) -> Result<i32> {
+    let older_than_secs = batch::parse_duration_secs(older_than)?;
+
+    for root in dirs {
+        if !root.is_dir() {
+            bail!("{} is not a directory", root.display());
+        }
+    }
+
+    // Gather the old batches first.
+    let mut old: Vec<(PathBuf, String, u64)> = Vec::new(); // (root, batch_id, age_secs)
+    for root in dirs {
+        let batches = batch::list_batches(root, shadow)?;
+        for (batch_id, manifest) in &batches {
+            if batch::batch_is_older_than(manifest, older_than_secs) {
+                old.push((root.clone(), batch_id.clone(), 0));
+            }
+        }
+    }
+
+    if old.is_empty() {
+        println!("prune: no batches older than {} — nothing to delete", older_than);
+        return Ok(0);
+    }
+
+    eprintln!();
+    eprintln!("╔══════════════════════════════════════════════════════════════╗");
+    eprintln!("║  DANGER — DELETING PROOFS                                    ║");
+    eprintln!("║                                                              ║");
+    eprintln!("║  This will PERMANENTLY DELETE the following batch proofs:    ║");
+    for (root, batch_id, _) in &old {
+        eprintln!("║    {:35}  {:?}", batch_id, root.display());
+    }
+    eprintln!("║                                                              ║");
+    eprintln!("║  These proofs will NOT be recreated automatically. Files     ║");
+    eprintln!("║  covered by them can only be re-proven by re-stamping, which ║");
+    eprintln!("║  requires the files to still exist and the calendars to work.║");
+    eprintln!("║                                                              ║");
+    eprintln!("║  Per-file .ots files already written by the expand command  ║");
+    eprintln!("║  are NOT affected — they stand alone.                       ║");
+    eprintln!("║                                                              ║");
+    eprintln!("║  Proceeding REQUIRES:  --i-understand-proof-loss             ║");
+    eprintln!("╚══════════════════════════════════════════════════════════════╝");
+    eprintln!();
+
+    if !i_understand_proof_loss {
+        eprintln!("prune: aborted — re-run with --i-understand-proof-loss to delete.");
+        return Ok(2);
+    }
+
+    // Now actually delete.
+    let mut deleted = 0usize;
+    for root in dirs {
+        let deleted_here = batch::prune_batches(root, shadow, older_than_secs)?;
+        deleted += deleted_here.len();
+        for id in deleted_here {
+            eprintln!("pruned: {id}");
+        }
+    }
+
+    println!("prune: deleted {} batch(es) older than {}", deleted, older_than);
+    Ok(0)
 }

@@ -34,7 +34,7 @@ async fn new_file_in_empty_dir_is_stamped() {
     std::fs::write(dir.join("note.txt"), data).unwrap();
 
     let mut state = MonitorState::with_version();
-    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
+    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None, None)
         .await
         .unwrap();
     assert_eq!(outcomes.len(), 1);
@@ -64,7 +64,7 @@ async fn unchanged_file_passes_through_without_restamping() {
 
     // First pass: stamps.
     let mut state = MonitorState::with_version();
-    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
+    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None, None)
         .await
         .unwrap();
     assert_eq!(o1[0].state, "stamped");
@@ -72,7 +72,7 @@ async fn unchanged_file_passes_through_without_restamping() {
 
     // Simulate a restart: reload state from disk.
     let mut state = monitor::load_state(&dir, None).unwrap();
-    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
+    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None, None)
         .await
         .unwrap();
     assert_eq!(o2[0].state, "unchanged");
@@ -91,7 +91,7 @@ async fn changed_file_is_restamped_and_old_ots_retained() {
     std::fs::write(dir.join("doc.txt"), data_v1).unwrap();
 
     let mut state = MonitorState::with_version();
-    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
+    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None, None)
         .await
         .unwrap();
     assert_eq!(o1[0].state, "stamped");
@@ -103,7 +103,7 @@ async fn changed_file_is_restamped_and_old_ots_retained() {
     std::fs::write(dir.join("doc.txt"), data_v2).unwrap();
 
     let mut state = monitor::load_state(&dir, None).unwrap();
-    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
+    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None, None)
         .await
         .unwrap();
     assert_eq!(o2.len(), 1);
@@ -140,7 +140,7 @@ async fn deleted_file_is_dropped_from_state() {
     std::fs::write(dir.join("gone.txt"), b"doomed").unwrap();
 
     let mut state = MonitorState::with_version();
-    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
+    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None, None)
         .await
         .unwrap();
     assert_eq!(o1[0].state, "stamped");
@@ -150,7 +150,7 @@ async fn deleted_file_is_dropped_from_state() {
     std::fs::remove_file(dir.join("gone.txt")).unwrap();
     // The .ots remains — nothing is deleted silently.
     let mut state = monitor::load_state(&dir, None).unwrap();
-    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
+    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None, None)
         .await
         .unwrap();
     assert_eq!(o2.len(), 1);
@@ -173,7 +173,7 @@ async fn new_file_with_already_valid_ots_is_verified_not_restamped() {
     std::fs::write(ots_path_for(&dir, "ready.txt"), &ots_bytes).unwrap();
 
     let mut state = MonitorState::with_version();
-    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
+    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None, None)
         .await
         .unwrap();
     assert_eq!(outcomes.len(), 1);
@@ -196,7 +196,7 @@ async fn corrupt_ots_is_replaced_and_retained() {
     std::fs::write(ots_path_for(&dir, "victim.txt"), garbage).unwrap();
 
     let mut state = MonitorState::with_version();
-    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
+    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None, None)
         .await
         .unwrap();
     assert_eq!(outcomes[0].state, "stamped");
@@ -230,7 +230,7 @@ async fn shadow_mode_new_file_is_stamped_into_shadow_dir() {
     std::fs::write(dir.join("note.txt"), data).unwrap();
 
     let mut state = MonitorState::with_version();
-    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None)
+    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None, None)
         .await
         .unwrap();
     assert_eq!(outcomes[0].state, "stamped");
@@ -255,7 +255,7 @@ async fn shadow_mode_change_restamps_with_backup_in_shadow_dir() {
     std::fs::write(dir.join("doc.txt"), v1).unwrap();
 
     let mut state = MonitorState::with_version();
-    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None)
+    let o1 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None, None)
         .await
         .unwrap();
     assert_eq!(o1[0].state, "stamped");
@@ -266,7 +266,7 @@ async fn shadow_mode_change_restamps_with_backup_in_shadow_dir() {
     std::fs::write(dir.join("doc.txt"), v2).unwrap();
 
     let mut state = monitor::load_state(&dir, Some(".ots-shadow")).unwrap();
-    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None)
+    let o2 = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None, None)
         .await
         .unwrap();
     assert_eq!(o2[0].state, "re-stamped");
@@ -299,7 +299,7 @@ async fn shadow_mode_state_lives_inside_shadow_dir() {
     std::fs::write(dir.join("a.txt"), b"x").unwrap();
 
     let mut state = MonitorState::with_version();
-    let _ = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None)
+    let _ = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None, None)
         .await
         .unwrap();
     monitor::save_state(&dir, Some(".ots-shadow"), &state).unwrap();
@@ -321,7 +321,7 @@ async fn shadow_mode_nested_files_mirror_paths() {
     std::fs::write(nested.join("deep.txt"), b"nested").unwrap();
 
     let mut state = MonitorState::with_version();
-    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None)
+    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), Some(".ots-shadow"), None, None)
         .await
         .unwrap();
     assert_eq!(outcomes[0].state, "stamped");
@@ -346,7 +346,7 @@ async fn many_files_stamped_in_parallel_pass_through_all() {
     }
 
     let mut state = MonitorState::with_version();
-    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None)
+    let outcomes = monitor::run_pass(&dir, &mut state, &cals, Duration::from_secs(10), None, None, None)
         .await
         .unwrap();
     assert_eq!(outcomes.len(), 20);

@@ -144,45 +144,45 @@ unless `--once` or `--exit-when-complete` is given.
 *Hidden files and `.ots` files themselves are skipped during directory
 walks* (including atomic-write temp files and the shadow directory).
 
-### Keep directories current (`monitor`)
+### Keep directories current (`monitor`) — batch mode by default
 
 ```sh
-ots monitor documents/          # scan recursively
+ots monitor documents/          # scan recursively (default: batch mode)
 ots monitor documents/ --once   # single pass, then exit
+ots monitor documents/ --no-batch   # force per-file stamping
 ```
 
-Each pass, every file in the watched directory is compared against the
-last scan — by size and mtime first (unchanged files are never re-read),
-then by content hash. For every file whose content changed (or that is
-new, or whose `.ots` is missing/corrupt), the timestamp is verified and
-if verification fails:
+**Batch mode is the default**: each pass collects new/changed files (same
+cheap skip + parallel hash-verify as before). When the set of files
+needing stamps reaches the `--threshold` (default 10), they are stamped
+as ONE merkle-rooted batch — one calendar submission and one `.ots` for
+the whole batch — exactly as described under `ots batch`
+(see *Batch stamping* below). Below threshold (or with `--no-batch`),
+files are stamped individually:
 
-* the old `.ots` is renamed to `<file>.ots.bak.<UTC timestamp>` (retained,
-  never deleted), and
+* the old `.ots` is renamed to `<file>.ots.bak.<UTC timestamp>` (retained), and
 * a fresh timestamp is created and installed as the file's `.ots`.
+
+`ots daemon start` uses the same logic by default (`--no-batch` to opt out).
 
 Files that were deleted are dropped from the state (their `.ots` files are
 left in place). The state lives in the shadow directory
 (`<dir>/.ots-shadow/.ots-monitor-state.json`), rewritten atomically after
 each pass. Exit codes: `0` = every watched file is verified or was
-stamped/re-stamped; `1` = errors (read/stamp/write failures — the failed
-file is kept in the state so the next pass retries it); `2` = nothing to
-watch.
+stamped/batched; `1` = errors; `2` = nothing to watch.
 
-### Batch stamping (`batch`)
+### Batch stamping (`ots batch` — alias for `ots monitor`)
 
-```sh
-ots batch documents/                    # scan recursively (foreground loop)
-ots batch documents/ --once             # single pass
-ots batch documents/ --threshold 20     # batch at 20+ changed files
-```
+`ots batch` is an alias for `ots monitor`. Batch-aware stamping is the
+default in both, and in the `ots daemon` daemon. See *Keep directories
+current (monitor) — batch mode by default* above.
 
-Per pass, `ots batch` collects new/changed files exactly like `ots monitor`
-(cheap skip, parallel hash + verify). When the set of files needing stamps is **≥ 10**
-(default `--threshold`), it builds ONE local merkle tree (no per-file nonces — the
-calendar only ever sees the batch root), submits only the root to the calendars,
-and writes ONE batch `.ots` plus a JSON manifest to the shadow directory.
-Below threshold, files are stamped individually (identical to `ots monitor`).
+With `--threshold <n>` (default 10), when the files needing stamps reach
+**≥ n**, they are stamped as ONE merkle-rooted batch — one calendar
+submission and one `.ots` for the whole batch — built
+with no per-file nonces (the calendar only ever sees the batch root).
+Below threshold, files are stamped individually (identical to
+`ots monitor --no-batch`).
 
 Every batch manifest records, per unique content:
 
@@ -238,6 +238,8 @@ ots daemon start <dir>...     # start (or re-attach) the daemon
 ots daemon status <dir>...    # reattach to the live status board
 ots daemon stop <dir>...      # shut the daemon down (TERM, then KILL)
 ```
+
+`start` uses **batch mode by default** (same options as `ots monitor`).
 
 `start` spawns the daemon as a detached background process (its state lives
 in the shadow directory of the first watched directory: `.ots-daemon.json`

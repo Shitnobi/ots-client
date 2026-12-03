@@ -99,9 +99,10 @@ enum Command {
         #[command(flatten)]
         shadow: ShadowArgs,
     },
-    /// Keep directories timestamped and current while running: scans for
-    /// file changes, verifies each changed file's timestamp, and makes a
-    /// fresh timestamp (retaining the old one) if verification fails.
+    /// Keep directories timestamped and current while running. Batch mode is the
+    /// default: when the files needing stamps reach the batch threshold, they are
+    /// stamped as ONE merkle-rooted batch. Below threshold (or with --no-batch),
+    /// files are stamped individually.
     Monitor {
         /// Directories to watch recursively
         #[arg(required = true)]
@@ -118,6 +119,12 @@ enum Command {
         /// Run exactly one pass and exit
         #[arg(long)]
         once: bool,
+        /// Files needing stamps before batch mode kicks in (default: 10)
+        #[arg(long, default_value = "10")]
+        threshold: usize,
+        /// Disable batch mode (stamp every file individually)
+        #[arg(long)]
+        no_batch: bool,
         #[command(flatten)]
         shadow: ShadowArgs,
     },
@@ -141,12 +148,9 @@ enum Command {
         #[command(flatten)]
         shadow: ShadowArgs,
     },
-    /// Batch stamping: collects new/changed files, and once the set reaches
-    /// 10 files, stamps them as a single merkle-rooted batch (one calendar
-    /// submission per batch). Below threshold, files are stamped individually.
+    /// Batch stamping (alias for `ots monitor` — batch-aware). Collects new/changed files and stamps them as a single merkle-rooted batch once the set reaches the threshold. Below threshold, files are stamped individually.
     ///
-    /// `ots batch <dir>... [--once] [--interval <secs>] [--timeout <secs>]
-    ///              [--calendars <list>] [--threshold <n>] [--no-shadow]`
+    /// `ots batch <dir>... [--once] [--interval <secs>] [--timeout <secs>] [--calendars <list>] [--threshold <n>] [--no-shadow]`
     Batch {
         /// Directories to watch recursively
         #[arg(required = true)]
@@ -160,9 +164,12 @@ enum Command {
         /// Calendar(s) for new stamps (default: the two canonical pools)
         #[arg(long, env = "OTS_CALENDARS", value_delimiter = ',')]
         calendars: Option<Vec<String>>,
-        /// Batch threshold (default: 10)
+        /// Files needing stamps before batch mode kicks in (default: 10)
         #[arg(long, default_value = "10")]
         threshold: usize,
+        /// Disable batch mode (stamp every file individually)
+        #[arg(long)]
+        no_batch: bool,
         /// Run exactly one pass and exit
         #[arg(long)]
         once: bool,
@@ -213,8 +220,9 @@ enum Command {
         #[command(flatten)]
         shadow: ShadowArgs,
     },
-    /// Run the monitor for these directories as a daemon, showing a live
-    /// status board. Start:  `ots daemon start <dir>...`. Re-attach while
+    /// Run a batch-aware monitor for these directories as a daemon, showing a live
+    /// status board (batch-rooted stamping is the default — `--no-batch` to
+    /// force per-file). Start:  `ots daemon start <dir>...`. Re-attach while
     /// it runs:  `ots daemon status <dir>...`. Shut it down:
     /// `ots daemon stop <dir>...`.
     Daemon {
@@ -240,6 +248,12 @@ enum DaemonAction {
         /// Calendar(s) for new stamps (default: the two canonical pools)
         #[arg(long, env = "OTS_CALENDARS", value_delimiter = ',')]
         calendars: Option<Vec<String>>,
+        /// Files needing stamps before batch mode kicks in (default: 10)
+        #[arg(long, default_value = "10")]
+        threshold: usize,
+        /// Disable batch mode (stamp every file individually)
+        #[arg(long)]
+        no_batch: bool,
         #[command(flatten)]
         shadow: ShadowArgs,
     },
@@ -276,6 +290,12 @@ enum DaemonAction {
         /// Calendars to use for new stamps
         #[arg(long, env = "OTS_CALENDARS", value_delimiter = ',')]
         calendars: Option<Vec<String>>,
+        /// Files needing stamps before batch mode kicks in (default: 10)
+        #[arg(long, default_value = "10")]
+        threshold: usize,
+        /// Disable batch mode (stamp every file individually)
+        #[arg(long)]
+        no_batch: bool,
         #[command(flatten)]
         shadow: ShadowArgs,
     },
@@ -459,16 +479,9 @@ async fn main() -> Result<()> {
                 None => bail!("digest not checked"),
             }
         }
-        Command::Monitor { dirs, interval, timeout, calendars, once, shadow } => {
-            let config = monitor::MonitorConfig {
-                roots: dirs,
-                interval: Duration::from_secs(interval),
-                timeout: Duration::from_secs(timeout),
-                calendars: resolve_calendars(calendars),
-                shadow: shadow.shadow(),
-                once,
-            };
-            let code = monitor::monitor_run(&config).await?;
+        Command::Monitor { dirs, interval, timeout, calendars, once, threshold, no_batch, shadow } => {
+            let batch_threshold = if no_batch { None } else { Some(threshold) };
+            let code = monitor_run_over(&dirs, shadow.shadow().as_deref(), interval, timeout, calendars, batch_threshold, once).await?;
             std::process::exit(code);
         }
         Command::Watch { paths, interval, timeout, once, exit_when_complete, shadow } => {
@@ -483,9 +496,10 @@ async fn main() -> Result<()> {
             let code = watch::watch(&config).await?;
             std::process::exit(code);
         }
-        Command::Batch { dirs, interval, timeout, calendars, threshold, once, shadow } => {
-            let shadow = shadow.shadow();
-            let code = run_batch_loop(&dirs, shadow.as_deref(), interval, timeout, calendars, threshold, once).await?;
+        Command::Batch { dirs, interval, timeout, calendars, threshold, no_batch, once, shadow } => {
+            // `ots batch` is an alias for `ots monitor` (which defaults to batch mode).
+            let batch_threshold = if no_batch { None } else { Some(threshold) };
+            let code = monitor_run_over(&dirs, shadow.shadow().as_deref(), interval, timeout, calendars, batch_threshold, once).await?;
             std::process::exit(code);
         }
         Command::Proof { file, output, json, shadow } => {
@@ -505,8 +519,9 @@ async fn main() -> Result<()> {
         }
         Command::Daemon { action } => {
             match action {
-                DaemonAction::Start { dirs, interval, timeout, calendars, shadow } => {
-                    daemon_start(&dirs, shadow.shadow(), interval, timeout, calendars).await?;
+                DaemonAction::Start { dirs, interval, timeout, calendars, threshold, no_batch, shadow } => {
+                    let batch_threshold = if no_batch { None } else { Some(threshold) };
+                    daemon_start(&dirs, shadow.shadow(), interval, timeout, calendars, batch_threshold).await?;
                 }
                 DaemonAction::Status { dirs, shadow } => {
                     let code = daemon_status(&dirs, shadow.shadow()).await?;
@@ -516,14 +531,16 @@ async fn main() -> Result<()> {
                     let code = daemon_stop(&dirs, shadow.shadow().as_deref())?;
                     std::process::exit(code);
                 }
-                DaemonAction::Run { dirs, interval, timeout, calendars, shadow } => {
+                DaemonAction::Run { dirs, interval, timeout, calendars, threshold, no_batch, shadow } => {
                     let shadow = shadow.shadow();
+                    let batch_threshold = if no_batch { None } else { Some(threshold) };
                     let code = daemon::run_daemon(
                         dirs,
                         shadow,
                         Duration::from_secs(interval),
                         Duration::from_secs(timeout),
                         resolve_calendars(calendars),
+                        batch_threshold,
                     )
                     .await?;
                     std::process::exit(code);
@@ -547,7 +564,7 @@ fn absolutize_dirs(dirs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 
 /// `ots daemon start <dirs>...` — spawn the daemon process (unless the
 /// daemon for these dirs is already running) and attach the status board.
-async fn daemon_start(dirs: &[PathBuf], shadow: Option<String>, interval: u64, timeout: u64, calendars: Option<Vec<String>>) -> Result<()> {
+async fn daemon_start(dirs: &[PathBuf], shadow: Option<String>, interval: u64, timeout: u64, calendars: Option<Vec<String>>, batch_threshold: Option<usize>) -> Result<()> {
     let dirs = absolutize_dirs(dirs)?;
     let root = dirs[0].clone();
     let shadow = shadow.as_deref();
@@ -568,6 +585,7 @@ async fn daemon_start(dirs: &[PathBuf], shadow: Option<String>, interval: u64, t
         Duration::from_secs(interval),
         Duration::from_secs(timeout),
         &cals,
+        batch_threshold,
     )?;
     let pid = child.id() as i32;
     eprintln!("starting daemon (pid {})…", pid);
@@ -627,68 +645,26 @@ fn daemon_stop(dirs: &[PathBuf], shadow: Option<&str>) -> Result<i32> {
 
 // ───────────────────────────── Batch commands ─────────────────────────────
 
-/// `ots batch <dir>...` — scan + batch-stamp loop. Returns the exit code.
-async fn run_batch_loop(
+/// Shared batch-aware monitor loop used by `ots monitor` and `ots batch`.
+async fn monitor_run_over(
     dirs: &[PathBuf],
     shadow: Option<&str>,
     interval_secs: u64,
     timeout_secs: u64,
     calendars: Option<Vec<String>>,
-    threshold: usize,
+    batch_threshold: Option<usize>,
     once: bool,
 ) -> Result<i32> {
-    for dir in dirs {
-        if !dir.is_dir() {
-            bail!("{} is not a directory", dir.display());
-        }
-    }
-    let cals = resolve_calendars(calendars);
-
-    // Per-directory state (shared with the monitor's state file name).
-    let mut states: Vec<(PathBuf, monitor::MonitorState)> = Vec::new();
-    for dir in dirs {
-        states.push((dir.clone(), monitor::load_state(dir, shadow)?));
-    }
-
-    let mut pass = 0u32;
-    loop {
-        pass += 1;
-        let mut total_errors = 0usize;
-        let mut total_changes = 0usize;
-        let mut total_files = 0usize;
-        for (root, state) in &mut states {
-            let outcomes = batch::run_batch_pass(
-                root,
-                state,
-                &cals,
-                Duration::from_secs(timeout_secs),
-                shadow,
-                threshold,
-            )
-            .await?;
-            monitor::save_state(root, shadow, state)?;
-
-            for outcome in &outcomes {
-                match outcome.state.as_str() {
-                    "error" => total_errors += 1,
-                    "batched" | "stamped" | "re-stamped" | "removed" => total_changes += 1,
-                    _ => {}
-                }
-                total_files += 1;
-                eprintln!("  [{}] {} — {}", outcome.state, outcome.file, outcome.detail);
-            }
-        }
-        eprintln!(
-            "batch: pass {} — {} file(s), {} errors, {} changed",
-            pass, total_files, total_errors, total_changes
-        );
-
-        let exit_code = if total_errors > 0 { 1 } else { 0 };
-        if once {
-            return Ok(exit_code);
-        }
-        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
-    }
+    let config = monitor::MonitorConfig {
+        roots: dirs.to_vec(),
+        interval: Duration::from_secs(interval_secs),
+        timeout: Duration::from_secs(timeout_secs),
+        calendars: resolve_calendars(calendars),
+        shadow: shadow.map(|s| s.to_string()),
+        batch_threshold,
+        once,
+    };
+    monitor::monitor_run(&config).await
 }
 
 /// `ots proof <file>` — extract this file's proof from the batches.

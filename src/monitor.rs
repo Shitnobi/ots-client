@@ -221,6 +221,7 @@ pub async fn run_pass(
     timeout: Duration,
     shadow: Option<&str>,
     on_file: Option<OnFile>,
+    batch_threshold: Option<usize>,
 ) -> anyhow::Result<Vec<MonitorOutcome>> {
     state.version = 1;
 
@@ -284,6 +285,7 @@ pub async fn run_pass(
                     rel,
                     size,
                     mtime_ns,
+                    path,
                     ots_path,
                     data,
                     sha256,
@@ -356,7 +358,79 @@ pub async fn run_pass(
         stamp_items.push((wf, had_prior, old_status));
     }
 
-    // Phase 4 — parallel stamp with a bounded worker pool.
+    // Phase 4a — batch stamping (the default): one merkle batch for all
+    // files needing stamps once the set reaches the threshold.
+    let threshold_enabled = batch_threshold.unwrap_or(usize::MAX);
+    if stamp_items.len() >= threshold_enabled {
+        let paths: Vec<PathBuf> = stamp_items.iter().map(|(wf, _, _)| wf.path.clone()).collect();
+        if let Some(cb) = on_file.as_ref() {
+            cb.lock().unwrap()("batching", &format!("{} files", stamp_items.len()));
+        }
+        match crate::batch::create_batch(root, shadow, &paths, calendars, timeout).await {
+            Ok(manifest) => {
+                let batch_id = manifest.batch_id_utc.clone();
+                for (wf, had_prior, _old_status) in stamp_items {
+                    let record = FileRecord {
+                        size: wf.size,
+                        mtime_ns: wf.mtime_ns,
+                        sha256: wf.sha256.clone(),
+                    };
+                    state.files.insert(wf.rel.clone(), record);
+                    let cb_action = if had_prior { "re-stamping" } else { "stamping" };
+                    if let Some(cb) = on_file.as_ref() {
+                        cb.lock().unwrap()(cb_action, &wf.rel);
+                    }
+                    outcomes.push(MonitorOutcome {
+                        file: wf.rel,
+                        state: "batched".into(),
+                        detail: format!("batched via batch {}", batch_id),
+                    });
+                }
+            }
+            Err(e) => {
+                eprintln!("batch: batch creation failed ({e}) — falling back to per-file stamps");
+                per_file_stamp(&stamp_items, &mut outcomes, state, calendars, timeout, on_file.clone()).await?;
+            }
+        }
+    } else {
+        // Phase 4b — per-file stamping (below threshold or disabled).
+        per_file_stamp(&stamp_items, &mut outcomes, state, calendars, timeout, on_file.clone()).await?;
+    }
+
+    // Deletions: drop state entries for files that are no longer present.
+    let mut gone: Vec<String> = Vec::new();
+    for rel in state.files.keys() {
+        if !current_rels.contains(rel.as_str()) {
+            gone.push(rel.clone());
+        }
+    }
+    for rel in &gone {
+        state.files.remove(rel);
+        outcomes.push(MonitorOutcome {
+            file: rel.clone(),
+            state: "removed".into(),
+            detail: "file no longer exists".into(),
+        });
+    }
+
+    // Deletions also include files that were skipped as "unchanged" —
+    // those are in current_rels already, so they survive.
+
+    // Sort outcomes by file for stable output.
+    outcomes.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok(outcomes)
+}
+
+/// Per-file stamping — one bounded semaphore + tokio tasks. Used when the
+/// batch threshold isn't met, or when batching is disabled.
+async fn per_file_stamp(
+    stamp_items: &[(WorkedFile, bool, String)],
+    outcomes: &mut Vec<MonitorOutcome>,
+    state: &mut MonitorState,
+    calendars: &[String],
+    timeout: Duration,
+    on_file: Option<OnFile>,
+) -> anyhow::Result<()> {
     let workers = parallel_workers();
     let semaphore = Arc::new(tokio::sync::Semaphore::new(workers));
     let mut tasks = Vec::new();
@@ -364,6 +438,9 @@ pub async fn run_pass(
         let semaphore = semaphore.clone();
         let on_file = on_file.clone();
         let calendars_owned = calendars.to_vec();
+        let wf = wf.clone();
+        let had_prior = *had_prior;
+        let old_status = old_status.clone();
         tasks.push(tokio::spawn(async move {
             let _permit = semaphore.acquire().await.expect("semaphore poisoned");
             let rel = wf.rel.clone();
@@ -439,36 +516,15 @@ pub async fn run_pass(
             }
         }
     }
-
-    // Deletions: drop state entries for files that are no longer present.
-    let mut gone: Vec<String> = Vec::new();
-    for rel in state.files.keys() {
-        if !current_rels.contains(rel.as_str()) {
-            gone.push(rel.clone());
-        }
-    }
-    for rel in &gone {
-        state.files.remove(rel);
-        outcomes.push(MonitorOutcome {
-            file: rel.clone(),
-            state: "removed".into(),
-            detail: "file no longer exists".into(),
-        });
-    }
-
-    // Deletions also include files that were skipped as "unchanged" —
-    // those are in current_rels already, so they survive.
-
-    // Sort outcomes by file for stable output.
-    outcomes.sort_by(|a, b| a.file.cmp(&b.file));
-    Ok(outcomes)
+    Ok(())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct WorkedFile {
     rel: String,
     size: u64,
     mtime_ns: i128,
+    path: PathBuf,
     ots_path: PathBuf,
     data: Vec<u8>,
     sha256: String,
@@ -501,6 +557,9 @@ pub struct MonitorConfig {
     pub calendars: Vec<String>,
     /// Shadow directory name (`None` = beside-the-file behavior).
     pub shadow: Option<String>,
+    /// Batch stamping threshold. `None` = never batch (per-file only).
+    /// `Some(t)` = batch when the stamping set reaches `t` files.
+    pub batch_threshold: Option<usize>,
     /// Run exactly one pass, then exit.
     pub once: bool,
 }
@@ -530,7 +589,7 @@ pub async fn monitor_run(config: &MonitorConfig) -> anyhow::Result<i32> {
         let mut total_changes = 0usize;
         let mut total_files = 0usize;
         for (root, state) in &mut states {
-            let outcomes = run_pass(root, state, &config.calendars, config.timeout, config.shadow.as_deref(), None).await?;
+            let outcomes = run_pass(root, state, &config.calendars, config.timeout, config.shadow.as_deref(), None, config.batch_threshold).await?;
             save_state(root, config.shadow.as_deref(), state)?;
 
             for outcome in &outcomes {

@@ -159,6 +159,7 @@ pub async fn run_daemon(
     interval: Duration,
     timeout: Duration,
     calendars: Vec<String>,
+    batch_threshold: Option<usize>,
 ) -> anyhow::Result<i32> {
     let root = roots[0].clone();
     let started_at = utc_now(SystemTime::now());
@@ -220,6 +221,7 @@ pub async fn run_daemon(
                 timeout,
                 shadow_ref,
                 Some(activity_sink),
+                batch_threshold,
             )
             .await?;
 
@@ -229,6 +231,7 @@ pub async fn run_daemon(
                     "error" => { total_errors += 1; meta.counts.error += 1; }
                     "stamped" => { total_changes += 1; meta.counts.stamped += 1; }
                     "re-stamped" => { total_changes += 1; meta.counts.restamped += 1; }
+                    "batched" => { total_changes += 1; meta.counts.stamped += 1; }
                     "verified" => { meta.counts.verified += 1; }
                     "unchanged" => { meta.counts.unchanged += 1; }
                     "removed" => { total_changes += 1; meta.counts.removed += 1; }
@@ -280,6 +283,7 @@ pub fn spawn_daemon(
     interval: Duration,
     timeout: Duration,
     calendars: &[String],
+    batch_threshold: Option<usize>,
 ) -> anyhow::Result<std::process::Child> {
     let exe = std::env::current_exe().context("cannot resolve current executable")?;
     let log = log_path(&roots[0], shadow);
@@ -304,6 +308,12 @@ pub fn spawn_daemon(
         args.push(name.to_string());
     } else {
         args.push("--no-shadow".into());
+    }
+    if let Some(t) = batch_threshold {
+        args.push("--threshold".into());
+        args.push(t.to_string());
+    } else {
+        args.push("--no-batch".into());
     }
     if !calendars.is_empty() {
         args.push("--calendars".into());

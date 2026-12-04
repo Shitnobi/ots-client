@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
-use ots_client::{batch, daemon, monitor, ots, watch};
+use ots_client::{batch, daemon, monitor, ots, version, watch};
 
 #[derive(Parser)]
 #[command(name = "ots", version, about = "OpenTimestamps client — stamp files, complete pending timestamps, keep directories current")]
@@ -125,6 +125,38 @@ enum Command {
         /// Disable batch mode (stamp every file individually)
         #[arg(long)]
         no_batch: bool,
+        #[command(flatten)]
+        shadow: ShadowArgs,
+    },
+    /// Version tracking: content-addressed versioned proofs for a watched
+    /// directory (first copy of every file is always retained).
+    ///
+    /// Static file types are skipped entirely. Git repositories: file versioning
+    /// is skipped (git tracks the files); instead the current git reference
+    /// (HEAD commit + tree + dirty flag) is stamped into the shadow directory.
+    /// Versioned filesystems (ZFS/Btrfs): all versioning stops.
+    Version {
+        /// Directories to watch recursively
+        #[arg(required = true)]
+        dirs: Vec<PathBuf>,
+        /// Seconds between passes (default 300)
+        #[arg(long, env = "OTS_INTERVAL", default_value = "300")]
+        interval: u64,
+        /// Per-calendar HTTP timeout in seconds (for git ref stamps)
+        #[arg(long, env = "OTS_TIMEOUT", default_value = "30")]
+        timeout: u64,
+        /// Keep the latest N versions per file (always keeps the first)
+        #[arg(long, env = "OTS_KEEP_LATEST", default_value = "10")]
+        keep_latest: usize,
+        /// Calendar(s) for the git-ref stamp
+        #[arg(long, env = "OTS_CALENDARS", value_delimiter = ',')]
+        calendars: Option<Vec<String>>,
+        /// Run exactly one pass and exit
+        #[arg(long)]
+        once: bool,
+        /// Skip the versioned-filesystem check (version everything even on ZFS/Btrfs)
+        #[arg(long)]
+        no_versioned_fs_check: bool,
         #[command(flatten)]
         shadow: ShadowArgs,
     },
@@ -517,6 +549,11 @@ async fn main() -> Result<()> {
             let code = run_prune(&dirs, &older_than, i_understand_proof_loss, shadow.as_deref())?;
             std::process::exit(code);
         }
+        Command::Version { dirs, interval, timeout, keep_latest, calendars, once, no_versioned_fs_check, shadow } => {
+            let shadow = shadow.shadow();
+            let code = run_version(&dirs, shadow.as_deref(), interval, timeout, keep_latest, calendars, once, no_versioned_fs_check).await?;
+            std::process::exit(code);
+        }
         Command::Daemon { action } => {
             match action {
                 DaemonAction::Start { dirs, interval, timeout, calendars, threshold, no_batch, shadow } => {
@@ -841,4 +878,122 @@ fn run_prune(dirs: &[PathBuf], older_than: &str, i_understand_proof_loss: bool, 
 
     println!("prune: deleted {} batch(es) older than {}", deleted, older_than);
     Ok(0)
+}
+
+// ───────────────────────────── Versioning ─────────────────────────────
+
+/// `ots version <dir>...` — track versions of files in watched directories
+/// (content-addressed, first copy always retained). Git repositories get a
+/// small git-ref stamp instead of per-file versioning. Versioned filesystems
+/// stop all versioning.
+async fn run_version(
+    dirs: &[PathBuf],
+    shadow: Option<&str>,
+    interval_secs: u64,
+    timeout_secs: u64,
+    keep_latest: usize,
+    calendars: Option<Vec<String>>,
+    once: bool,
+    no_versioned_fs_check: bool,
+) -> Result<i32> {
+    for dir in dirs {
+        if !dir.is_dir() {
+            bail!("{} is not a directory", dir.display());
+        }
+    }
+
+    let cals = resolve_calendars(calendars);
+    let mut pass = 0u32;
+
+    loop {
+        pass += 1;
+        let mut total_errors = 0usize;
+        let mut total_changes = 0usize;
+        let mut total_files = 0usize;
+
+        for root in dirs {
+            // Versioned filesystem check (once per dir).
+            if !no_versioned_fs_check && version::is_versioned_filesystem(root) {
+                eprintln!("version: {} — versioned filesystem detected (ZFS/Btrfs) — NOT tracking versions", root.display());
+                continue;
+            }
+
+            // Git repo check (once per dir).
+            if let Some(repo_root) = version::detect_git_repo(root) {
+                let stamp = match version::read_git_ref(&repo_root) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: cannot read git ref for {}: {e}", repo_root.display());
+                        total_errors += 1;
+                        continue;
+                    }
+                };
+                let stamp_doc = version::git_stamp_json(&stamp);
+                let shadow_dir = match shadow {
+                    Some(name) => root.join(name),
+                    None => root.to_path_buf(),
+                };
+                if let Err(e) = std::fs::create_dir_all(&shadow_dir) {
+                    eprintln!("error: cannot create shadow directory: {e}");
+                    total_errors += 1;
+                    continue;
+                }
+                let json_path = shadow_dir.join("git-ref.json");
+                if let Err(e) = std::fs::write(&json_path, stamp_doc.as_bytes()) {
+                    eprintln!("error: cannot write git-ref.json: {e}");
+                    total_errors += 1;
+                    continue;
+                }
+                match ots::stamp(stamp_doc.as_bytes(), &cals, Duration::from_secs(timeout_secs)).await {
+                    Ok(bytes) => {
+                        let ots_path = shadow_dir.join("git-ref.json.ots");
+                        if let Err(e) = watch::atomic_write(&ots_path, &bytes) {
+                            eprintln!("error: cannot write git-ref.json.ots: {e}");
+                            total_errors += 1;
+                            continue;
+                        }
+                        let dirty = if stamp.dirty { " (dirty)" } else { "" };
+                        eprintln!("version: {} ({}){} — git ref stamped ({})",
+                            stamp.commit_hex,
+                            stamp.branch.as_deref().unwrap_or("detached"),
+                            dirty,
+                            ots_path.display());
+                        total_changes += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("error: cannot stamp git ref: {e}");
+                        total_errors += 1;
+                        continue;
+                    }
+                }
+                continue;
+            }
+
+            // Normal directory — run the versioning pass.
+            let (outcomes, _manifest) = version::run_version_pass(
+                root,
+                shadow,
+                keep_latest,
+                None::<&mut dyn FnMut(&str, &str)>,
+            )?;
+
+            for outcome in &outcomes {
+                match outcome.state.as_str() {
+                    "recorded" | "removed" => total_changes += 1,
+                    "error" => total_errors += 1,
+                    _ => {}
+                }
+                total_files += 1;
+                eprintln!("  [{}] {} — {}", outcome.state, outcome.file, outcome.detail);
+            }
+        }
+
+        eprintln!("version: pass {} — {} file(s), {} errors, {} changed", pass, total_files, total_errors, total_changes);
+
+        let exit_code = if total_errors > 0 { 1 } else { 0 };
+        if once {
+            return Ok(exit_code);
+        }
+        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+    }
 }

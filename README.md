@@ -95,6 +95,8 @@ ots proof <file> [--output <path>] [--json] [--no-shadow | --shadow-dir <name>]
 ots expand <dir>... [--yes] [--no-shadow | --shadow-dir <name>]
 ots prune <dir>... --older-than <duration> --i-understand-proof-loss
                                     [--no-shadow | --shadow-dir <name>]
+ots version <dir>... [--once] [--interval <secs>] [--keep-latest <n>]
+                                    [--calendars <list>] [--no-shadow | --shadow-dir <name>]
 ```
 
 ### Shadow directories
@@ -230,6 +232,38 @@ of losing proofs) and refuses to proceed. Deleting old batches is irreversible �
 files covered by them can be re-proven only by re-stamping (requires the files
 to still exist and the calendars to work). Per-file `.ots` files written by
 `ots expand` are NOT affected (they stand alone).
+
+### Version tracking (`version`)
+
+```sh
+ots version documents/                  # scan recursively (foreground loop)
+ots version documents/ --once           # single pass
+ots version documents/ --keep-latest 5  # keep latest 5 versions (first always kept)
+```
+
+`ots version` is a content-addressed version store (git-annex style):
+
+- **First copy is always retained** — no pruning window may drop the first
+  version of any file. Only the latest N versions (default 10, flag
+  `--keep-latest`) plus the first version of each file are kept.
+- Content blobs are stored content-addressed under
+  `<dir>/.ots-shadow/versions/<2-hex>/<sha256>` — shared across identical
+  file contents, content-addressed.
+- Each file's manifest entry (`.ots-shadow/versions.json`) records
+  `path`, `first_version_recorded_unix`, and a list of `{msg0_hex, size,
+  mtime_ns, recorded_unix}` per known version.
+- **Static file types are excluded** entirely (archives, disk images,
+  packages/binaries/fonts — see `src/version.rs` for the list).
+- **Git repositories are excluded** from file versioning (git tracks the
+  files); instead the current git reference (HEAD commit + tree + dirty
+  flag) is written to `git-ref.json` and stamped as
+  `.ots-shadow/git-ref.json.ots` — committing to the repo contents.
+- **Versioned filesystems** (ZFS, Btrfs) stop ALL versioning for the
+  directory — we print a banner and do nothing (detected via `stat -f`).
+  Use the filesystem's native features for this. (Option `--no-versioned-fs-check`
+  skips the check.)
+
+Run with `--once` to do a single pass.
 
 ### Daemon mode (`daemon`)
 

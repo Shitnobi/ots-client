@@ -9,4 +9,5 @@ pub mod batch;
 pub mod daemon;
 pub mod monitor;
 pub mod ots;
+pub mod version;
 pub mod watch;

@@ -84,11 +84,11 @@ const STATIC_EXTENSIONS: &[&str] = &[
     // Images
     "png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "ico", "tif", "tiff",
     "psd", "psb", "ai", "raw", "cr2", "cr3", "nef", "arw", "orf", "raf", "rw2",
-    "pef", "dng", "heic", "heif", "avif", "svg", "eps", "xcf", "pcx", "heic",
+    "pef", "dng", "heic", "heif", "avif", "svg", "eps", "xcf", "pcx",
     // Video
     "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg",
     "vob", "ts", "3gp", "ogv", "rm", "rmvb", "asf", "f4v", "mts", "m2ts",
-    "m4v", "dv", "divx", "xvid", "vcd",
+    "dv", "divx", "xvid", "vcd",
     // Audio
     "mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "aiff", "aif",
     "mid", "midi", "smf", "ra", "ac3", "dts", "mp2", "mp1", "mpa", "w64",

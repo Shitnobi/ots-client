@@ -78,9 +78,21 @@ const STATIC_EXTENSIONS: &[&str] = &[
     "iso", "img", "wim", "vdi", "vmdk", "vhd", "ova", "raw", "qcow2", "dmg",
     // Packages / binaries
     "exe", "msi", "pkg", "appimage", "deb", "rpm", "apk", "elf", "so", "dll", "dylib",
-    "jar", "class", "bin", "dat", "ipa", "cab", "msi",
+    "jar", "class", "bin", "dat", "ipa", "cab",
     // Fonts
     "ttf", "otf", "woff", "woff2",
+    // Images
+    "png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp", "ico", "tif", "tiff",
+    "psd", "psb", "ai", "raw", "cr2", "cr3", "nef", "arw", "orf", "raf", "rw2",
+    "pef", "dng", "heic", "heif", "avif", "svg", "eps", "xcf", "pcx", "heic",
+    // Video
+    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg",
+    "vob", "ts", "3gp", "ogv", "rm", "rmvb", "asf", "f4v", "mts", "m2ts",
+    "m4v", "dv", "divx", "xvid", "vcd",
+    // Audio
+    "mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "aiff", "aif",
+    "mid", "midi", "smf", "ra", "ac3", "dts", "mp2", "mp1", "mpa", "w64",
+    "au", "snd", "aifc",
 ];
 
 fn file_extension(path: &Path) -> String {
@@ -617,6 +629,19 @@ mod tests {
         assert!(is_static_file(Path::new("data.tar.gz")));
         assert!(is_static_file(Path::new("a.woff2")));
         assert!(is_static_file(Path::new("installer.exe")));
+        // Pictures
+        assert!(is_static_file(Path::new("photo.png")));
+        assert!(is_static_file(Path::new("photo.jpg")));
+        assert!(is_static_file(Path::new("image.webp")));
+        assert!(is_static_file(Path::new("camera.cr2")));
+        // Videos
+        assert!(is_static_file(Path::new("clip.mp4")));
+        assert!(is_static_file(Path::new("movie.mkv")));
+        assert!(is_static_file(Path::new("clip.webm")));
+        // Audio
+        assert!(is_static_file(Path::new("song.mp3")));
+        assert!(is_static_file(Path::new("track.flac")));
+        assert!(is_static_file(Path::new("sound.wav")));
         assert!(!is_static_file(Path::new("source.txt")));
         assert!(!is_static_file(Path::new("README.md")));
         assert!(!is_static_file(Path::new("no-extension")));
